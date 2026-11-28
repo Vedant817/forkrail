@@ -6,7 +6,7 @@
 #   curl -fsSL https://forkrail.com/install | sh
 #
 # forkrail.com/install redirects to this script in the newest release:
-# https://github.com/soorower/forkrail-cli/releases/latest/download/install.sh
+# https://github.com/forkrail/forkrail/releases/latest/download/install.sh
 #
 # Plain POSIX sh, ASCII only, every variable in braces where text follows it: macOS's /bin/sh is
 # bash 3.2, which in a UTF-8 terminal reads a non-ASCII letter (an ellipsis, say) right after $name as part of the name.
@@ -16,7 +16,7 @@
 set -eu
 
 main() {
-  REPO="${FORKRAIL_REPO:-soorower/forkrail-cli}"
+  REPO="${FORKRAIL_REPO:-forkrail/forkrail}"
   BIN="${FORKRAIL_BIN:-$HOME/.local/bin}"
 
   os="$(uname -s)"

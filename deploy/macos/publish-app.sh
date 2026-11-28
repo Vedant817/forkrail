@@ -3,16 +3,16 @@
 # this checkout's version, as Forkrail.dmg with its .sha256: for a release published before the
 # Mac app (publish.sh adds it to new ones). Its link for the newest release is
 # https://forkrail.com/download/mac, a redirect to
-# https://github.com/soorower/forkrail-cli/releases/latest/download/Forkrail.dmg.
+# https://github.com/forkrail/forkrail/releases/latest/download/Forkrail.dmg.
 #
 #   FORKRAIL_NOTARY_PROFILE=<profile> deploy/macos/publish-app.sh
 #
 # FORKRAIL_SIGN_IDENTITY defaults to this Mac's first "Developer ID Application" identity.
-# REPO defaults to soorower/forkrail-cli. Needs gh, signed in, allowed to upload to its releases.
+# REPO defaults to forkrail/forkrail. Needs gh, signed in, allowed to upload to its releases.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-REPO="${REPO:-soorower/forkrail-cli}"
+REPO="${REPO:-forkrail/forkrail}"
 
 die() { echo "$*" >&2; exit 1; }
 

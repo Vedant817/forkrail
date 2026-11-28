@@ -5,7 +5,7 @@
 #   irm https://forkrail.com/install.ps1 | iex
 #
 # forkrail.com/install.ps1 redirects to this script in the newest release:
-# https://github.com/soorower/forkrail-cli/releases/latest/download/install.ps1
+# https://github.com/forkrail/forkrail/releases/latest/download/install.ps1
 #
 # For Windows PowerShell 5.1 (every Windows 10 and 11) and PowerShell 7. It runs in the caller's
 # own session (iex), so it never calls `exit`, which would close their window: a failure throws.
@@ -18,7 +18,7 @@
   # GitHub takes TLS 1.2 or newer; an older .NET under Windows PowerShell may not offer it unasked.
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-  $repo = if ($env:FORKRAIL_REPO) { $env:FORKRAIL_REPO } else { 'soorower/forkrail-cli' }
+  $repo = if ($env:FORKRAIL_REPO) { $env:FORKRAIL_REPO } else { 'forkrail/forkrail' }
   $bin = if ($env:FORKRAIL_BIN) { $env:FORKRAIL_BIN } else { Join-Path $env:LOCALAPPDATA 'Programs\forkrail' }
   $bin = $bin.TrimEnd('\')
 

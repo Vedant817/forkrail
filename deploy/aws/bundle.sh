@@ -8,7 +8,7 @@
 #   deploy/aws/bundle.sh DIR [BUILDER_IMAGE|keep]
 #
 # Builds the router and the Lambda binaries for arm64 (cargo-zigbuild), zips the functions with
-# their own scripts (`zip`), builds web/ (the forkrail-dashboard checkout) at its HEAD with `forkrail
+# their own scripts (`zip`), builds web/ (the dashboard checkout) at its HEAD with `forkrail
 # build` (so an install publishes the dashboard without building it: a new AWS
 # account's functions may get only 512 MB, and the build needs about 1.5 GB), and copies the
 # builder image BUILDER_IMAGE (a registry reference, `repo@sha256:...`; crane must be signed in to
@@ -16,7 +16,7 @@
 # function that AWS_PROFILE reaches is used: read only, nothing in that account changes. `keep`
 # keeps the image DIR has from an earlier run and reads no AWS account at all.
 #
-# FORKRAIL_WEB_DIR is the forkrail-dashboard checkout to build (default web/ beside this repo's root).
+# FORKRAIL_WEB_DIR is the dashboard checkout to build (default web/ beside this repo's root).
 #
 # The release carries forkrail's LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt (deploy/release/notices.py:
 # the licences of the Rust crates and the dashboard's npm packages in it). Paths under $HOME are
@@ -43,7 +43,7 @@ IMAGE="${2:-}"
 mkdir -p "$DIR"
 DIR="$(cd "$DIR" && pwd)"
 for tool in cargo-zigbuild crane npm zip git curl shasum python3; do command -v "$tool" >/dev/null || die "needs $tool"; done
-[ -e "$WEB/.git" ] || die "no forkrail-dashboard checkout at $WEB (set FORKRAIL_WEB_DIR)"
+[ -e "$WEB/.git" ] || die "no dashboard checkout at $WEB (set FORKRAIL_WEB_DIR)"
 [ -f "$ROOT/LICENSE" ] && [ -f "$ROOT/NOTICE" ] || die "$ROOT has no LICENSE and NOTICE"
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=~"
 

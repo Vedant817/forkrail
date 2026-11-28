@@ -25,7 +25,7 @@ __pycache__/
 /tools/latency/
 /test-apps/vercel-latency/
 
-# The dashboard (github.com/soorower/forkrail-dashboard), when checked out inside this one.
+# The dashboard (github.com/forkrail/dashboard), when checked out inside this one.
 /web/
 
 # Editor and agent settings.

@@ -18,7 +18,7 @@
 # (FORKRAIL_RELEASE_SHA256), so `forkrail install` takes that release and no other: run this
 # script whole for every change to the release, never `gh release upload` a new tar by hand.
 #
-# REPO (default soorower/forkrail-cli) must be public for strangers to download from it.
+# REPO (default forkrail/forkrail) must be public for strangers to download from it.
 # Needs gh (signed in, allowed to make releases in REPO), cargo, cargo-zigbuild, the Rust targets
 # below (rustup target add ...), tar, zip and shasum. The version is crates/cli/Cargo.toml's: the CLI
 # downloads the release of its own version, so publish a new version for every release.
@@ -33,7 +33,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-REPO="${REPO:-soorower/forkrail-cli}"
+REPO="${REPO:-forkrail/forkrail}"
 MAC_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
 LINUX_TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
 # Windows on Intel and AMD, and on Arm. Built with zig like Linux's, as .zip files (Windows opens

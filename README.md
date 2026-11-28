@@ -15,11 +15,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/soorower/forkrail-cli/releases/latest"><img src="https://img.shields.io/github/v/release/soorower/forkrail-cli?style=flat-square&label=release&color=18181b" alt="Latest release"></a>
+  <a href="https://github.com/forkrail/forkrail/releases/latest"><img src="https://img.shields.io/github/v/release/forkrail/forkrail?style=flat-square&label=release&color=18181b" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-18181b?style=flat-square" alt="Apache 2.0 licence"></a>
   <img src="https://img.shields.io/badge/macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-18181b?style=flat-square" alt="macOS, Linux and Windows">
   <img src="https://img.shields.io/badge/built%20with-Rust-18181b?style=flat-square&logo=rust" alt="Built with Rust">
-  <a href="https://github.com/soorower/forkrail-cli/stargazers"><img src="https://img.shields.io/github/stars/soorower/forkrail-cli?style=flat-square&color=18181b" alt="GitHub stars"></a>
+  <a href="https://github.com/forkrail/forkrail/stargazers"><img src="https://img.shields.io/github/stars/forkrail/forkrail?style=flat-square&color=18181b" alt="GitHub stars"></a>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
   &nbsp;·&nbsp;
   <a href="https://forkrail.com/download/mac"><b>Download for Mac</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/soorower/forkrail-dashboard"><b>Dashboard source</b></a>
+  <a href="https://github.com/forkrail/dashboard"><b>Dashboard source</b></a>
 </p>
 
 <br>
@@ -155,7 +155,7 @@ The software is free and open source. In your AWS account, the parts that are al
 
 ## What's in this repository
 
-This is all of forkrail except the dashboard, which is [soorower/forkrail-dashboard](https://github.com/soorower/forkrail-dashboard).
+This is all of forkrail except the dashboard, which is [forkrail/dashboard](https://github.com/forkrail/dashboard).
 
 | Folder | What it is |
 |---|---|

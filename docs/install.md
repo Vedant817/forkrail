@@ -13,7 +13,7 @@ curl -fsSL https://forkrail.com/install | sh
 ```
 
 `forkrail.com/install` redirects to `install.sh` in the newest release on GitHub
-(`https://github.com/soorower/forkrail-cli/releases/latest/download/install.sh`, which works as
+(`https://github.com/forkrail/forkrail/releases/latest/download/install.sh`, which works as
 well). It puts `forkrail` in `~/.local/bin` (or `FORKRAIL_BIN`), for macOS (Apple silicon or Intel) or
 Linux (x86_64 or arm64), after checking the download against its SHA-256. Nothing else is
 installed. The macOS programs are signed with a Developer ID and notarized by Apple, so they open
@@ -201,7 +201,7 @@ The usual ones on a new account:
 
 A release is everything `forkrail install` copies into an account, for one CLI version. To make one
 and publish it where the installer and `install.sh` download from (GitHub releases of
-`soorower/forkrail-cli`, which cost nothing to host):
+`forkrail/forkrail`, which cost nothing to host):
 
 ```bash
 deploy/aws/bundle.sh DIR [BUILDER_IMAGE|keep]   # the release folder

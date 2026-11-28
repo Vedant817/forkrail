@@ -20,8 +20,8 @@
   "peerDependencies": { "@nuxt/kit": ">=3", "next": ">=13.4", "react": ">=18", "vue": ">=3" },
   "peerDependenciesMeta": { "@nuxt/kit": { "optional": true }, "next": { "optional": true }, "react": { "optional": true }, "vue": { "optional": true } },
   "scripts": { "test": "node --test test.js" },
-  "repository": { "type": "git", "url": "git+https://github.com/soorower/forkrail-cli.git", "directory": "packages/analytics" },
-  "homepage": "https://github.com/soorower/forkrail-cli/tree/main/packages/analytics#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/forkrail/forkrail.git", "directory": "packages/analytics" },
+  "homepage": "https://github.com/forkrail/forkrail/tree/main/packages/analytics#readme",
   "keywords": ["analytics", "web-analytics", "forkrail", "privacy", "cookieless", "nextjs", "react", "vue", "svelte", "astro", "nuxt"],
   "publishConfig": { "access": "public" }
 }

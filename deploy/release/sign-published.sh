@@ -7,11 +7,11 @@
 #   FORKRAIL_NOTARY_PROFILE=<profile> deploy/release/sign-published.sh VERSION
 #
 # FORKRAIL_SIGN_IDENTITY defaults to this Mac's first "Developer ID Application" identity.
-# REPO defaults to soorower/forkrail-cli. Needs gh, signed in, allowed to upload to its releases.
+# REPO defaults to forkrail/forkrail. Needs gh, signed in, allowed to upload to its releases.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="${REPO:-soorower/forkrail-cli}"
+REPO="${REPO:-forkrail/forkrail}"
 
 log() { echo "==> $*" >&2; }
 die() { echo "$*" >&2; exit 1; }

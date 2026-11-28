@@ -16,7 +16,7 @@ use super::Reporter;
 use super::release::MANIFEST;
 
 /// Where releases are published, as `<base>/v<version>/<file>`.
-pub const RELEASES: &str = "https://github.com/soorower/forkrail-cli/releases/download";
+pub const RELEASES: &str = "https://github.com/forkrail/forkrail/releases/download";
 /// Another place to take releases from (a mirror, or a test), in the same layout.
 pub const RELEASES_ENV: &str = "FORKRAIL_RELEASES_URL";
 /// A release is about 1 GB; more than this is refused.
