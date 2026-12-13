@@ -152,6 +152,9 @@ CLOUDFLARE_TOKEN_PARAM=/forkrail/cloudflare-api-token
 CHALLENGE_KEY_PARAM=/forkrail/router/challenge-key
 # The routers' shared key for their link, over which pages go between them (cache/peers.rs).
 PEER_KEY_PARAM=/forkrail/router/peer-key
+# The secret CloudFront sends the routers (crates/router/src/front.rs), made by deploy/aws/cloudfront.sh;
+# routers read it only with FORKRAIL_CLOUDFRONT_SECRET_PARAM set.
+CLOUDFRONT_SECRET_PARAM=/forkrail/router/cloudfront-secret
 # The port routers reach each other on for pages, open to the other routers' addresses only.
 PEER_PORT=7445
 # The install's own secrets' key (deploy/install/install-secrets.yaml): the token, the challenge and
@@ -282,7 +285,9 @@ ensure_roles() {
     --arg ingest "arn:aws:ssm:$STATE_REGION:$ACCOUNT:parameter$CLICKHOUSE_INGEST_PARAM" \
     --arg challenge "arn:aws:ssm:$STATE_REGION:$ACCOUNT:parameter$CHALLENGE_KEY_PARAM" \
     --arg peer "arn:aws:ssm:$STATE_REGION:$ACCOUNT:parameter$PEER_KEY_PARAM" \
+    --arg cloudfront "arn:aws:ssm:$STATE_REGION:$ACCOUNT:parameter$CLOUDFRONT_SECRET_PARAM" \
     --arg schedules "arn:aws:sqs:$STATE_REGION:$ACCOUNT:forkrail-schedules" \
+    --arg edge_stream "arn:aws:kinesis:*:$ACCOUNT:stream/forkrail-edge" \
     --arg events "arn:aws:sqs:$STATE_REGION:$ACCOUNT:forkrail-events" \
     --arg spend "arn:aws:sqs:$STATE_REGION:$ACCOUNT:forkrail-spend" \
     --arg notify "arn:aws:lambda:*:$ACCOUNT:function:forkrail-notify" \
@@ -317,16 +322,19 @@ ensure_roles() {
       {Effect: "Allow", Action: ["s3:PutObject", "s3:DeleteObject"], Resource: $salts},
       {Effect: "Allow", Action: "cloudwatch:PutMetricData", Resource: "*",
         Condition: {StringEquals: {"cloudwatch:namespace": "forkrail"}}},
-      {Effect: "Allow", Action: "ssm:GetParameter", Resource: [$token, $ingest, $challenge, $peer]},
+      {Effect: "Allow", Action: "ssm:GetParameter", Resource: [$token, $ingest, $challenge, $peer, $cloudfront]},
       # Its four secrets, decrypted through SSM with the install key, and no other parameter of the
       # account: AmazonSSMManagedInstanceCore (for Run Command) allows ssm:GetParameter on all.
       {Sid: "OwnSecrets", Effect: "Allow", Action: "kms:Decrypt", Resource: $keys, Condition: {
         "ForAnyValue:StringEquals": {"kms:ResourceAliases": $install_key},
-        StringEquals: {"kms:ViaService": $ssm, "kms:EncryptionContext:PARAMETER_ARN": [$token, $ingest, $challenge, $peer]}}},
+        StringEquals: {"kms:ViaService": $ssm, "kms:EncryptionContext:PARAMETER_ARN": [$token, $ingest, $challenge, $peer, $cloudfront]}}},
       {Sid: "NoOtherParameters", Effect: "Deny",
         Action: ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"],
-        NotResource: [$token, $ingest, $challenge, $peer]},
-      {Effect: "Allow", Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource: $schedules}]}')"
+        NotResource: [$token, $ingest, $challenge, $peer, $cloudfront]},
+      {Effect: "Allow", Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource: $schedules},
+      # The real-time log stream of CloudFront, only where an install has one (deploy/aws/edge-stream.sh):
+      # read by one router (crates/router/src/edge_stream.rs). Never written from here.
+      {Effect: "Allow", Action: ["kinesis:ListShards", "kinesis:GetShardIterator", "kinesis:GetRecords", "kinesis:DescribeStreamSummary"], Resource: $edge_stream}]}')"
   if ! aws iam get-instance-profile --instance-profile-name "$NAME" >/dev/null 2>&1; then
     aws iam create-instance-profile --instance-profile-name "$NAME" --tags "Key=$TAG_KEY,Value=$TAG_VALUE" >/dev/null
     aws iam add-role-to-instance-profile --instance-profile-name "$NAME" --role-name "$NAME"

@@ -57,6 +57,11 @@ pub struct Settings {
     /// Written by the installer and by publishing, which takes a region off once it allows more.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub memory_limits: BTreeMap<String, u32>,
+    /// With CloudFront in front of the routers: its distribution's id, so a pause, a resume or a
+    /// delete drops what CloudFront stored for the project (`forkrail spend edge`, crate::edge).
+    /// Without it nothing of CloudFront's is called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_distribution: Option<String>,
 }
 
 fn default_base_domain() -> String {
@@ -65,7 +70,7 @@ fn default_base_domain() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { base_domain: default_base_domain(), regions: Vec::new(), dashboard: None, addresses: Vec::new(), memory_limits: BTreeMap::new() }
+        Settings { base_domain: default_base_domain(), regions: Vec::new(), dashboard: None, addresses: Vec::new(), memory_limits: BTreeMap::new(), edge_distribution: None }
     }
 }
 

@@ -195,7 +195,7 @@ pub async fn deployment(ctx: &Ctx, record: &DeploymentRecord) -> Warmed {
 }
 
 /// How many environments the routers keep alive per region for `project`'s production
-/// deployment: its own setting, or None for the routers' default (`FORKRAIL_KEEP_WARM`, 1).
+/// deployment: its own setting, or None for the routers' default (`FORKRAIL_KEEP_WARM`, 0: off).
 pub async fn keep_get(ctx: &Ctx, project: &str) -> anyhow::Result<Option<KeepWarm>> {
     let routes = ctx.store.get_value::<forkrail_common::routes::Routes>(ROUTES_KEY).await?.unwrap_or_default();
     Ok(routes.projects.get(project).and_then(|p| p.keep_warm))

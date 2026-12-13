@@ -228,9 +228,7 @@ pub async fn run(ctx: &Ctx, op: ProtectionOp) -> Result<Value> {
             .await?
         }
         ProtectionOp::Default { scope } => {
-            let routes = ctx
-                .store
-                .update::<Routes, _>(ROUTES_KEY, |routes| {
+            let routes = crate::edge::update_routes(ctx, |routes| {
                     let mut routes = routes.unwrap_or_default();
                     routes.protection.get_or_insert_with(ProtectionConfig::default).default = scope;
                     routes.validate().map_err(anyhow::Error::msg)?;
@@ -245,9 +243,7 @@ pub async fn run(ctx: &Ctx, op: ProtectionOp) -> Result<Value> {
 /// Change `project`'s settings (starting from the install's default when it has none of its
 /// own), and write the table.
 async fn change(ctx: &Ctx, project: &str, mut f: impl FnMut(&Routes, &mut Protection) -> Result<()>) -> Result<Value> {
-    let routes = ctx
-        .store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    let routes = crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             let mut p = effective(&routes, project).0;
             f(&routes, &mut p)?;
@@ -303,9 +299,7 @@ pub async fn setup(ctx: &Ctx, login: Option<String>, rotate: bool) -> Result<Val
             (public, Some(pem))
         }
     };
-    let routes = ctx
-        .store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    let routes = crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             let config = routes.protection.get_or_insert_with(ProtectionConfig::default);
             if !config.keys.contains(&public) {

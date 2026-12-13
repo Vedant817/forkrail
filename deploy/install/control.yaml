@@ -45,9 +45,18 @@ Parameters:
     MinValue: 256
     MaxValue: 10240
     Description: MB. Less only where the account allows less (new accounts start low).
+  EdgeDistribution:
+    Type: String
+    Default: ""
+    AllowedPattern: "([A-Z0-9]{10,32})?"
+    Description: >-
+      With CloudFront in front of the routers (deploy/aws/cloudfront.sh): its distribution's id,
+      so a pause, a resume or a delete drops what CloudFront stored for the project
+      (crates/cli/src/edge.rs). Empty: no distribution, and the function may call none.
 
 Conditions:
   Reserved: !Not [!Equals [!Ref ReservedConcurrency, 0]]
+  HasEdgeDistribution: !Not [!Equals [!Ref EdgeDistribution, ""]]
 
 Resources:
   # Its audit trail: one line per call, with who asked and what about (never a value). Small, so
@@ -292,6 +301,16 @@ Resources:
                 Condition:
                   StringEquals:
                     iam:PassedToService: lambda.amazonaws.com
+              # What CloudFront stored for a project, dropped by its tag on a pause, a resume
+              # or a delete (edge.rs): invalidations on the one distribution, and nothing else
+              # of CloudFront's.
+              - !If
+                - HasEdgeDistribution
+                - Sid: EdgeCopies
+                  Effect: Allow
+                  Action: cloudfront:CreateInvalidation
+                  Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${EdgeDistribution}
+                - !Ref AWS::NoValue
               # Schedules (schedules.rs): each project's EventBridge Scheduler group and its
               # schedules, written from its production deployment (deploy/install/schedules.yaml).
               - Sid: ProjectSchedules
@@ -478,6 +497,13 @@ Resources:
       LoggingConfig:
         LogGroup: !Ref LogGroup
         LogFormat: Text
+      # The distribution's id for the function itself (crates/cli/src/edge.rs reads it before the
+      # install's settings, which an older CLI rewriting them would drop it from).
+      Environment: !If
+        - HasEdgeDistribution
+        - Variables:
+            FORKRAIL_EDGE_DISTRIBUTION: !Ref EdgeDistribution
+        - !Ref AWS::NoValue
 
   # The dashboard's role may invoke it. The builder stack lets the builds topic in too; nothing else
   # is let in by the function's policy.

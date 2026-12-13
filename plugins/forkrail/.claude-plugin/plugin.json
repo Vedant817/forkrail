@@ -1,0 +1,13 @@
+{
+  "name": "forkrail",
+  "version": "0.1.6",
+  "description": "Deploy web apps to Forkrail, read build and runtime logs, roll back, and manage env vars and domains, as you.",
+  "author": {
+    "name": "Forkrail",
+    "url": "https://forkrail.com"
+  },
+  "homepage": "https://forkrail.com/docs/agents",
+  "repository": "https://github.com/forkrail/forkrail",
+  "license": "Apache-2.0",
+  "keywords": ["forkrail", "deploy", "hosting", "preview", "logs", "rollback", "nextjs", "vercel"]
+}

@@ -18,13 +18,13 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::buildlog::{Stream, print_line};
+use crate::buildlog::Stream;
 use crate::deploy::{self, check_project, log};
 use crate::fetch::Http;
 use crate::git;
 use crate::login::Saved;
-use crate::package::TempDir;
-use crate::remote::{RemoteDeploy, UploadUrl};
+use crate::progress::{self, Progress};
+use crate::remote::{self, RemoteDeploy, UploadUrl};
 use crate::report::Line;
 use crate::source;
 use crate::env::Pulled;
@@ -234,35 +234,34 @@ pub async fn inspect(client: &Client, id: &str) -> Result<()> {
 
 /// A page of a deployment's build log, and how the deployment stands.
 #[derive(Deserialize)]
-struct LogPage {
-    lines: Vec<Line>,
+pub struct LogPage {
+    pub lines: Vec<Line>,
     #[serde(default)]
-    more: bool,
+    pub more: bool,
     /// Every line is here: nothing more will come.
     #[serde(default)]
-    complete: bool,
+    pub complete: bool,
     /// Read from the copy kept when the build ended, which has every line.
     #[serde(default)]
-    kept: bool,
-    deployment: Standing,
+    pub kept: bool,
+    pub deployment: Standing,
 }
 
+/// How a deployment stands, as a page of its build log says.
 #[derive(Deserialize)]
-struct Standing {
-    status: Status,
+pub struct Standing {
+    pub status: Status,
     /// Older dashboards don't say.
     #[serde(default)]
-    target: Option<Target>,
+    pub target: Option<Target>,
     #[serde(default)]
-    urls: Vec<String>,
+    pub urls: Vec<String>,
     #[serde(default)]
-    error: Option<Failure>,
+    pub error: Option<Failure>,
     #[serde(default)]
-    building_at: Option<String>,
+    pub ended_at: Option<String>,
     #[serde(default)]
-    ended_at: Option<String>,
-    #[serde(default)]
-    has_log: bool,
+    pub has_log: bool,
 }
 
 /// `forkrail inspect ID --logs`: a deployment's build log, once it has ended.
@@ -299,7 +298,7 @@ pub async fn inspect_logs(client: &Client, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn checked_id(id: &str) -> Result<&str> {
+pub fn checked_id(id: &str) -> Result<&str> {
     if id.len() != 8 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         bail!("{id:?} isn't a deployment id (8 hex digits, as `forkrail ls PROJECT` lists them)");
     }
@@ -310,20 +309,39 @@ fn checked_id(id: &str) -> Result<&str> {
 
 /// A build the API started.
 #[derive(Deserialize)]
-struct Started {
-    id: String,
-    project: String,
+pub struct Started {
+    pub id: String,
+    pub project: String,
+    /// The deployment's page in the dashboard.
     #[serde(default)]
-    dashboard: Option<String>,
+    pub dashboard: Option<String>,
     /// A redeploy that published a kept build again has no build to follow.
     #[serde(default)]
-    building: bool,
+    pub building: bool,
+}
+
+/// A deploy the API took: the build it started, and what it was asked.
+pub struct Begun {
+    pub started: Started,
+    pub target: Target,
+    /// The command that deploys production of the same folder (`forkrail --prod`, …).
+    pub production: String,
 }
 
 /// `forkrail deploy` for someone signed in: upload the project in `dir`, build it in the install's
 /// builder and show its log until it ends.
 pub async fn deploy(client: &Client, args: RemoteDeploy) -> Result<()> {
-    let dir = args.dir.canonicalize().with_context(|| format!("{}", args.dir.display()))?;
+    let progress = Progress::new(args.logs);
+    let begun = begin_deploy(client, args, &progress).await?;
+    watch(client, &begun.started, &progress, Some(&begun.production)).await
+}
+
+/// Upload the project in `args.dir` and have the install's builder start building it: what a
+/// deploy is before its build is followed, for `deploy` here and for coding agents (agent.rs),
+/// which follow it their own way. `progress` shows the upload.
+pub async fn begin_deploy(client: &Client, args: RemoteDeploy, progress: &Progress) -> Result<Begun> {
+    let dir = deploy::project_dir(&args.dir)?;
+    let production = deploy::production_command(&args.dir, &dir, args.project.as_deref());
     // Read here too, so a vercel.json the builder would refuse fails before anything's uploaded.
     let spec = vercel::read(&dir)?;
     let project = match args.project {
@@ -335,8 +353,8 @@ pub async fn deploy(client: &Client, args: RemoteDeploy) -> Result<()> {
         bail!("--skip-domain is for production deployments");
     }
     let target = if args.prod { Target::Production } else { Target::Preview };
-    log(&format!("{project}: {}, {}, built in the install's builder", spec.describe(), target.as_str()));
-    let upload = upload(client, &dir, &project).await?;
+    progress.say(&remote::headline(&project, target, &spec.describe()));
+    let upload = upload(client, &dir, &project, progress).await?;
     let started: Started = client
         .post(
             "deployments",
@@ -354,74 +372,70 @@ pub async fn deploy(client: &Client, args: RemoteDeploy) -> Result<()> {
             }),
         )
         .await?;
-    watch(client, &started).await
+    Ok(Begun { started, target, production })
 }
 
 /// Zip the project in `dir` and put it at the address the API signs for it, unless the same source
 /// is there already.
-async fn upload(client: &Client, dir: &Path, project: &str) -> Result<source::Archive> {
-    let tmp = TempDir::new("upload")?;
-    let path = tmp.path().join("source.zip");
-    let archive = {
-        let (dir, path) = (dir.to_path_buf(), path.clone());
-        tokio::task::spawn_blocking(move || source::upload_archive(&dir, &path)).await.context("zipping the source")??
-    };
-    let zipped = std::fs::metadata(&path)?.len();
-    let size = format!("{} files ({:.1} MB)", archive.files, zipped as f64 / 1e6);
-    let place: UploadUrl = client.post("uploads", json!({ "project": project, "sha256": archive.sha256, "bytes": zipped })).await?;
+async fn upload(client: &Client, dir: &Path, project: &str, progress: &Progress) -> Result<source::Archive> {
+    progress.begin("Uploading");
+    let zipped = remote::Zipped::new(dir).await?;
+    progress.relabel(&format!("Uploading {}", zipped.describe()));
+    let place: UploadUrl = client.post("uploads", json!({ "project": project, "sha256": zipped.archive.sha256, "bytes": zipped.bytes })).await?;
     if place.exists {
-        log(&format!("source: {size}, the same as uploaded before"));
-        return Ok(archive);
+        progress.done(&zipped.uploaded(false));
+        return Ok(zipped.archive);
     }
     let url = place.url.context("the API gave no address to upload to")?;
-    let started = Instant::now();
-    let body = Bytes::from(tokio::fs::read(&path).await.context("reading the zipped source")?);
+    let body = Bytes::from(tokio::fs::read(&zipped.path).await.context("reading the zipped source")?);
     // The length goes with the body; the other headers are what the address was signed with.
     let headers: Vec<(&str, &str)> = place.headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("content-length")).map(|(n, v)| (n.as_str(), v.as_str())).collect();
     client.http.call(Method::PUT, &url, &headers, Some(body)).await.context("uploading the source")?;
-    log(&format!("source: {size} uploaded in {:.1} s", started.elapsed().as_secs_f64()));
-    Ok(archive)
+    progress.done(&zipped.uploaded(true));
+    Ok(zipped.archive)
 }
 
-/// Say where a build can be seen, show its log until it ends, and say how it ended: its URLs on
-/// stdout once ready, an error if it failed or was canceled.
-async fn watch(client: &Client, started: &Started) -> Result<()> {
+/// Say where a build can be seen, show its steps (or with `--logs` its whole log) until it ends,
+/// and say how it ended: its URLs once ready, an error if it failed or was canceled. A ready
+/// preview also says how it goes to production, as remote::watch does.
+async fn watch(client: &Client, started: &Started, progress: &Progress, production: Option<&str>) -> Result<()> {
     let id = &started.id;
-    match &started.dashboard {
-        Some(page) => log(&format!("deployment {id} is building: {page}")),
-        None => log(&format!("deployment {id} is building")),
-    }
-    let Some(standing) = follow(client, id).await? else { return Ok(()) };
+    progress.building(id, started.dashboard.as_deref());
+    let Some(standing) = follow(client, id, progress).await? else { return Ok(()) };
+    let ended = standing.ended_at.as_deref().and_then(state::parse_rfc3339_ms);
     match standing.status {
         Status::Ready => {
-            let took = match (standing.building_at.as_deref().and_then(state::parse_rfc3339_ms), standing.ended_at.as_deref().and_then(state::parse_rfc3339_ms)) {
-                (Some(from), Some(to)) => format!(" in {:.1} s", to.saturating_sub(from) as f64 / 1000.0),
-                _ => String::new(),
-            };
-            log(&format!("deployment {id} is ready{took}"));
-            for url in &standing.urls {
-                println!("{url}");
-            }
+            progress.ended(true, ended);
+            progress.ready(&started.project, standing.target, &standing.urls);
+            progress::print_urls(&standing.urls);
             if standing.target == Some(Target::Preview)
                 && let Ok(list) = client.get::<Deployments>(&format!("projects/{}/deployments", started.project)).await
             {
-                log(&deploy::preview_ready_note(&started.project, id, list.production.is_some()));
+                progress.say(&format!("   {}", deploy::preview_ready_note(&started.project, id, list.production.is_some(), production)));
             }
             Ok(())
         }
         Status::Error => {
+            progress.ended(false, ended);
+            progress.show_tail();
             let error = standing.error.as_ref();
             let step = error.and_then(|e| e.step.as_deref()).map(|s| format!(" ({})", s.to_lowercase())).unwrap_or_default();
-            bail!("deployment {id} failed{step}: {}", error.map_or("no reason recorded", |e| e.message.as_str()))
+            bail!("deployment {id} failed{step}: {}{}", error.map_or("no reason recorded", |e| e.message.as_str()), progress.whole_log(id, started.dashboard.as_deref()))
         }
-        Status::Canceled => bail!("deployment {id} was canceled"),
+        Status::Canceled => {
+            progress.ended(false, ended);
+            match standing.error.as_ref() {
+                Some(why) => bail!("deployment {id} was canceled: {}", why.message),
+                None => bail!("deployment {id} was canceled"),
+            }
+        }
         Status::Building | Status::Queued => Ok(()),
     }
 }
 
-/// Show a build's log as it's written until the deployment ends; how it stands then. `None` after
-/// Ctrl-C, which stops the showing, not the build.
-async fn follow(client: &Client, id: &str) -> Result<Option<Standing>> {
+/// Follow a build's log as it's written into `progress` until the deployment ends; how it stands
+/// then. `None` after Ctrl-C, which stops the following, not the build.
+async fn follow(client: &Client, id: &str, progress: &Progress) -> Result<Option<Standing>> {
     let mut after = 0u32;
     let mut ended: Option<Instant> = None;
     let mut failures = 0u32;
@@ -439,7 +453,7 @@ async fn follow(client: &Client, id: &str) -> Result<Option<Standing>> {
                     if !page.kept && line.seq != after + 1 {
                         break;
                     }
-                    print_line(Stream::parse(&line.stream), &crate::buildlog::printable(&line.text));
+                    progress.line(Stream::parse(&line.stream), &line.text, Some(line.t));
                     after = line.seq;
                 }
                 if page.more {
@@ -465,7 +479,7 @@ async fn follow(client: &Client, id: &str) -> Result<Option<Standing>> {
         tokio::select! {
             _ = tokio::time::sleep(FOLLOW_EVERY) => {}
             _ = &mut ctrl_c => {
-                eprintln!("\nstopped showing the log; deployment {id} goes on building (`forkrail cancel {id}` stops it)");
+                progress.left(id);
                 return Ok(None);
             }
         }
@@ -507,7 +521,7 @@ pub async fn rollback(client: &Client, project: &str, to: Option<&str>) -> Resul
 }
 
 /// `forkrail redeploy ID`.
-pub async fn redeploy(client: &Client, id: &str, prod: bool, skip_domain: bool, no_cache: bool) -> Result<()> {
+pub async fn redeploy(client: &Client, id: &str, prod: bool, skip_domain: bool, no_cache: bool, logs: bool) -> Result<()> {
     let id = checked_id(id)?;
     let body = json!({ "production": prod, "skip_domain": skip_domain, "no_cache": no_cache });
     let (started, answer): (Started, Value) = {
@@ -515,7 +529,9 @@ pub async fn redeploy(client: &Client, id: &str, prod: bool, skip_domain: bool, 
         (serde_json::from_value(answer.clone()).context("reading the API's answer")?, answer)
     };
     if started.building {
-        return watch(client, &started).await;
+        let progress = Progress::new(logs);
+        progress.say(&format!("Redeploying {} from deployment {id}", started.project));
+        return watch(client, &started, &progress, None).await;
     }
     log(&format!("{}: deployment {id} published again as {}", started.project, started.id));
     print_urls(&answer);

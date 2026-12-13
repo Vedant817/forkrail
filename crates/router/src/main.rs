@@ -193,6 +193,22 @@
 //!   or the shared key in SSM (`FORKRAIL_CHALLENGE_KEY_PARAM`), `FORKRAIL_CHALLENGE_BITS` (default
 //!   18). Attack mode lets verified crawlers by (`bots.rs`; `FORKRAIL_BOTS=0` fetches no lists,
 //!   `FORKRAIL_BOTS_DIR` keeps them)
+//! - CloudFront in front of the routers (see `front.rs`), off unless one of these is set:
+//!   `FORKRAIL_CLOUDFRONT_SECRET` (the distribution's origin secret, 32+ characters) or
+//!   `FORKRAIL_CLOUDFRONT_SECRET_PARAM` (the SSM parameter holding it). A request with the secret
+//!   from CloudFront's origin-facing addresses is the viewer's (address, host, JA4), is priced at
+//!   CloudFront's rates, and its connection stays open while idle for `front::IDLE`
+//! - What CloudFront may keep of the routers' answers (see `edge_cache.rs`), off unless
+//!   `FORKRAIL_EDGE_CACHE` is `all` or names projects (commas between): a deployment's files and
+//!   the answers whose own headers ask for it are then kept at CloudFront for those projects, and
+//!   every other answer through CloudFront is marked `private`. Unset, no answer is changed. Set
+//!   it on every router before the distribution's cache policy stores anything
+//!   (`deploy/aws/cloudfront.sh cache`)
+//! - CloudFront's real-time log stream (see `edge_stream.rs`), off unless `FORKRAIL_EDGE_STREAM`
+//!   names the Kinesis stream (its name or ARN; `FORKRAIL_EDGE_STREAM_REGION` where that isn't the
+//!   table's, `FORKRAIL_EDGE_STREAM_SAMPLE` the log configuration's rate, default 100): one router
+//!   reads it and counts the requests CloudFront answered without a router (its cache, its
+//!   redirects, its own errors) for each host's project
 //! - JA4 (see `ja4.rs`): every HTTPS connection's ClientHello is fingerprinted before rustls reads
 //!   it (`ja4` in the access log, `ja4_digest` conditions, `ja4` rate-limit keys)
 //! - System mitigations (see `shield.rs`), before everything for every project:
@@ -284,9 +300,13 @@ mod budgets;
 mod cache;
 mod certs;
 mod challenge;
+mod compress;
 mod early;
+mod edge_cache;
+mod edge_stream;
 mod events;
 mod firewall;
+mod front;
 mod geo;
 mod images;
 mod insights;
@@ -450,6 +470,21 @@ async fn challenger_from_env() -> Result<challenge::Challenger, BoxError> {
     })
 }
 
+/// CloudFront in front of the routers (`front.rs`): off without a secret. A parameter named but
+/// unreadable stops the start (the router it would replace keeps serving), since every request
+/// through CloudFront would otherwise reach no app.
+async fn front_from_env() -> Result<front::Front, BoxError> {
+    let secret = match (std::env::var("FORKRAIL_CLOUDFRONT_SECRET"), std::env::var("FORKRAIL_CLOUDFRONT_SECRET_PARAM")) {
+        (Ok(secret), _) => secret,
+        (Err(_), Ok(name)) if !name.trim().is_empty() => {
+            let out = ssm_client().await.get_parameter().name(name.trim()).with_decryption(true).send().await.map_err(|e| format!("CloudFront secret {name}: {}", aws_sdk_ssm::error::DisplayErrorContext(&e)))?;
+            out.parameter.and_then(|p| p.value).ok_or_else(|| format!("CloudFront secret {name}: no value"))?
+        }
+        _ => return Ok(front::Front::default()),
+    };
+    Ok(front::Front::new(&secret).ok_or("FORKRAIL_CLOUDFRONT_SECRET: at least 32 printable characters")?)
+}
+
 /// Settings for Lambda clients, in the router's own region.
 async fn lambda_config() -> aws_config::SdkConfig {
     aws_config::defaults(BehaviorVersion::latest())
@@ -480,6 +515,25 @@ async fn ssm_client() -> aws_sdk_ssm::Client {
         .load()
         .await;
     aws_sdk_ssm::Client::new(&config)
+}
+
+/// For the install's CloudFront log stream (`edge_stream.rs`), in `region` or the table's.
+async fn kinesis_client(region: Option<String>) -> aws_sdk_kinesis::Client {
+    let loader = in_state_region(aws_config::defaults(BehaviorVersion::latest()));
+    let loader = match region {
+        Some(region) => loader.region(Region::new(region)),
+        None => loader,
+    };
+    let config = loader
+        .timeout_config(
+            TimeoutConfig::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .operation_timeout(Duration::from_secs(10))
+                .build(),
+        )
+        .load()
+        .await;
+    aws_sdk_kinesis::Client::new(&config)
 }
 
 async fn s3_client() -> aws_sdk_s3::Client {
@@ -839,7 +893,11 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
     // (`proxy::oversized_head`) to be what refuses one, as on HTTP/1.
     server.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT).max_headers(500);
     server.http2().max_header_list_size(256 << 10);
+    // CloudFront's connections (`front.rs`): the same, kept while idle until CloudFront lets go.
+    let mut edge_server = server.clone();
+    edge_server.http1().header_read_timeout(front::IDLE);
     let server = Arc::new(server);
+    let edge_server = Arc::new(edge_server);
     let graceful = GracefulShutdown::new();
     loop {
         let accepted = tokio::select! {
@@ -856,9 +914,13 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
             }
         };
         // The system mitigations first: a blocked address, or one with too many connections open,
-        // is closed before anything is spent on it (no handshake, no log line).
+        // is closed before anything is spent on it (no handshake, no log line). An edge of the
+        // install's CloudFront carries many viewers: each of its requests is held to the limits as
+        // its viewer's (`front.rs`).
+        let edge = matches!(kind, Listener::Tls) && proxy.front.is_edge(peer.ip());
         let admitted = match kind {
             Listener::Plain(Entry::Schedule) => None,
+            _ if edge => None,
             _ => match proxy.shield.admit(peer.ip()) {
                 Ok(conn) => Some(conn),
                 Err(_) => continue,
@@ -866,16 +928,19 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
         };
         let _ = tcp.set_nodelay(true);
         // The spend ledger reads what the kernel counted on it (`spend.rs`): a schedule's run, from
-        // this machine to itself, costs nothing.
+        // this machine to itself, costs nothing, nor does CloudFront's (its requests are priced
+        // one by one).
         let meter = match kind {
             Listener::Plain(Entry::Schedule) => None,
+            _ if edge => None,
             _ => {
                 let zone = proxy.geo.lookup(peer.ip().to_canonical()).country.as_deref().and_then(forkrail_common::prices::Zone::of_country);
                 Some(spend::ledger().client(wire::hold(&tcp), zone))
             }
         };
         let watcher = graceful.watcher();
-        let (server, proxy, tls) = (server.clone(), proxy.clone(), tls.clone());
+        let server = if edge { edge_server.clone() } else { server.clone() };
+        let (proxy, tls) = (proxy.clone(), tls.clone());
         tokio::spawn(async move {
             let _admitted = admitted;
             match (kind, tls) {
@@ -894,7 +959,7 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                         Ok::<_, std::io::Error>((stream, ja4.map(Arc::<str>::from), early))
                     };
                     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
-                        Ok(Ok((stream, ja4, early))) => connection(stream, peer, Listener::Tls, &server, proxy, watcher, ja4, early, meter.clone()).await,
+                        Ok(Ok((stream, ja4, early))) => connection(stream, peer, Listener::Tls, &server, proxy, watcher, ja4, early, meter.clone(), edge).await,
                         Ok(Err(e)) => {
                             TLS_FAILED.fetch_add(1, Ordering::Relaxed);
                             debug!(%peer, error = %e, "TLS handshake failed");
@@ -905,7 +970,7 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                         }
                     }
                 }
-                (kind, _) => connection(tcp, peer, kind, &server, proxy, watcher, None, None, meter.clone()).await,
+                (kind, _) => connection(tcp, peer, kind, &server, proxy, watcher, None, None, meter.clone(), false).await,
             }
             // Its last counts, a failed handshake's included (they're the install's).
             if let Some(meter) = meter {
@@ -939,10 +1004,14 @@ async fn connection<IO>(
     ja4: Option<Arc<str>>,
     early: Option<early::Expected>,
     meter: Option<Arc<spend::Conn>>,
+    edge: bool,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(io);
+    let opened = std::time::Instant::now();
+    // How many requests the connection has carried: each request's place on it (`front::ConnSeq`).
+    let carried = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let result = match kind {
         Listener::Redirect => {
             let meter = meter.clone();
@@ -973,10 +1042,12 @@ async fn connection<IO>(
             // it has its answer (or the connection ends).
             let early = std::sync::Mutex::new(early);
             let meter = meter.clone();
+            let seq = carried.clone();
             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                 if let Some(ja4) = &ja4 {
                     req.extensions_mut().insert(proxy::Ja4(ja4.clone()));
                 }
+                req.extensions_mut().insert(front::ConnSeq(seq.fetch_add(1, Ordering::Relaxed).saturating_add(1)));
                 if let Some(meter) = &meter {
                     req.extensions_mut().insert(meter.clone());
                 }
@@ -992,9 +1063,31 @@ async fn connection<IO>(
             watcher.watch(server.serve_connection(io, service).into_owned()).await
         }
     };
-    if let Err(e) = result {
+    if edge {
+        // An edge's connection carries many viewers' requests at once, and every one still on it
+        // ends with it. The HTTP/2 library ends one without a word when a guard of its own trips
+        // (too many resets of its own making, too many small DATA frames), and so does the edge
+        // when it closes: each end is said, with its reason, so a group of requests cut short
+        // (`client_gone`) can be traced to it.
+        info!(%peer, requests = carried.load(Ordering::Relaxed), open_s = opened.elapsed().as_secs(), error = %edge_end(&result), "edge connection ended");
+    } else if let Err(e) = result {
         debug!(%peer, error = %e, "client connection ended");
     }
+}
+
+/// Why an edge's connection ended, for its log line: nothing when it closed without an error, else
+/// the error with every cause under it (an HTTP/2 GOAWAY's code, who sent it and its debug data
+/// are in the causes, not in the first error's own words).
+fn edge_end(result: &Result<(), BoxError>) -> String {
+    let Err(e) = result else { return String::new() };
+    let mut said = format!("{e}");
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        said.push_str(&format!(": {c}"));
+        cause = c.source();
+    }
+    // The whole of it as the library keeps it, which names a GOAWAY's sender (`Library`, `Remote`).
+    format!("{said} [{e:?}]")
 }
 
 /// A listener another router can bind beside this one (`SO_REUSEPORT`), so a restart starts the new
@@ -1219,6 +1312,17 @@ async fn main() -> Result<(), BoxError> {
         None => None,
     };
     tokio::spawn(budgets::budgets().run(registry.clone(), files));
+    // CloudFront's real-time log stream, where the install has one: the requests CloudFront
+    // answers without a router (its cache, its redirects, its own errors), counted from its lines.
+    if let Some(stream) = edge_stream::Config::from_env().map_err(|e| -> BoxError { e.into() })? {
+        match state_bucket() {
+            Some(bucket) => {
+                let kinesis = kinesis_client(stream.region.clone()).await;
+                tokio::spawn(edge_stream::run(stream, registry.clone(), s3_client().await, bucket, kinesis));
+            }
+            None => warn!("FORKRAIL_EDGE_STREAM is set, but the routing table isn't in S3 (FORKRAIL_ROUTES): the stream's lease is kept beside it, so it isn't read"),
+        }
+    }
 
     let egress = tunnel::parse_egress(&env_or("FORKRAIL_EGRESS_TARGETS", "")).map_err(|e| format!("FORKRAIL_EGRESS_TARGETS: {e}"))?;
     if !egress.is_empty() {
@@ -1313,6 +1417,19 @@ async fn main() -> Result<(), BoxError> {
     info!(shared_key = proxy.challenger.shared, bits = proxy.challenger.bits(), "firewall challenge ready");
     if env_or("FORKRAIL_BOTS", "1") != "0" {
         tokio::spawn(proxy.bots.clone().follow(PathBuf::from(env_or("FORKRAIL_BOTS_DIR", bots::DEFAULT_DIR))));
+    }
+    proxy.front = Arc::new(front_from_env().await?);
+    if proxy.front.enabled() {
+        info!("CloudFront in front: requests with its secret are their viewers'");
+        tokio::spawn(proxy.front.clone().follow(PathBuf::from(env_or("FORKRAIL_BOTS_DIR", bots::DEFAULT_DIR))));
+    }
+    proxy.edge_cache = edge_cache::switch().clone();
+    let edge_cache = proxy.edge_cache.set(&env_or(edge_cache::ENV, ""));
+    if proxy.edge_cache.on() {
+        match proxy.front.enabled() {
+            true => info!("what CloudFront keeps is the routers' to say: {edge_cache}; every other answer through it is marked private"),
+            false => warn!("{} is set, but CloudFront isn't in front (no secret): nothing comes through it", edge_cache::ENV),
+        }
     }
     // The firewall follows the routing table; the first configurations are in force before any
     // listener opens, so a restart never lets through what the firewall refuses.
@@ -1475,7 +1592,54 @@ fn sink_config() -> Result<Option<sink::Config>, BoxError> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cap;
+    use super::{BoxError, Duration, Infallible, TokioExecutor, TokioIo, auto, edge_end, parse_cap, service_fn};
+
+    #[test]
+    fn an_edge_connections_end_says_nothing_when_clean_and_every_cause_of_an_error() {
+        assert_eq!(edge_end(&Ok(())), "");
+        let inner = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer");
+        let outer: BoxError = Box::new(std::io::Error::new(std::io::ErrorKind::Other, inner));
+        let said = edge_end(&Err(outer));
+        assert!(said.starts_with("reset by peer"), "{said}");
+        assert!(said.contains("ConnectionReset"), "the error as it's kept, too: {said}");
+    }
+
+    /// The HTTP/2 library ends a whole connection when one of its own guards trips, and every
+    /// request still on it ends with it; behind an edge those are many viewers' requests. Here the
+    /// guard is the one on empty DATA frames, tripped by one stream: the server's end of the
+    /// connection comes back as an error that says the GOAWAY's code and that the library sent it,
+    /// which is what the edge connection's log line says.
+    #[tokio::test]
+    async fn the_http2_librarys_guard_is_named_when_it_ends_an_edges_connection() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let serve = tokio::spawn(async move {
+            let service = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                use http_body_util::BodyExt;
+                let _ = req.into_body().collect().await;
+                Ok::<_, Infallible>(hyper::Response::new(http_body_util::Empty::<bytes::Bytes>::new()))
+            });
+            auto::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(server_io), service).await
+        });
+        let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
+        let client = tokio::spawn(conn);
+        let request = hyper::Request::post("https://app.example/").body(()).unwrap();
+        let (_response, mut body) = send.send_request(request, false).unwrap();
+        // Empty DATA frames that don't end the stream: past the library's count the connection goes.
+        for _ in 0..400 {
+            if body.send_data(bytes::Bytes::new(), false).is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(10), serve).await.expect("the server's side ends").unwrap();
+        let said = edge_end(&result);
+        // The code, and that this side's library sent the GOAWAY, not the edge. (Which guard it was
+        // goes to the peer alone, in the GOAWAY's debug data.)
+        assert!(said.contains("ENHANCE_YOUR_CALM") && said.contains("Library"), "{said}");
+        assert!(!said.contains("Remote"), "{said}");
+        let _ = client.await;
+    }
+
 
     #[test]
     fn worker_caps() {

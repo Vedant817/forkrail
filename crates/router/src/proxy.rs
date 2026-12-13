@@ -154,6 +154,9 @@ const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 const DEPLOYMENT_HEADER: HeaderName = HeaderName::from_static("x-forkrail-deployment");
 /// On responses the router makes itself for a reason a client can act on.
 const ERROR_HEADER: HeaderName = HeaderName::from_static("x-forkrail-error");
+/// On every response on its way out through CloudFront: whose it is, for CloudFront to keep with
+/// a stored copy (`forkrail_common::EDGE_TAG_HEADER`).
+const EDGE_TAGS: HeaderName = HeaderName::from_static(forkrail_common::EDGE_TAG_HEADER);
 /// Answered by the router itself on every host, for health checks from outside: it never reaches
 /// an app and isn't in the access log.
 pub const HEALTH_PATH: &str = "/_forkrail/health";
@@ -214,6 +217,10 @@ pub struct Proxy {
     pub challenger: Arc<crate::challenge::Challenger>,
     /// Verified crawlers' and webhook senders' addresses, which attack mode lets by (`bots.rs`).
     pub bots: Arc<crate::bots::Bots>,
+    /// A CloudFront distribution in front of the routers, if the install has one (`front.rs`).
+    pub front: Arc<crate::front::Front>,
+    /// Which projects' answers CloudFront may keep (`edge_cache.rs`); off unless set.
+    pub edge_cache: Arc<crate::edge_cache::Switch>,
     /// Image Optimization (`images.rs`); `None` answers a deployment's `/_vercel/image` with 502.
     pub images: Option<Arc<crate::images::Images>>,
     /// Functions' answers kept and served again (`cache.rs`); `None` keeps none.
@@ -292,6 +299,8 @@ impl Proxy {
             shield: Arc::default(),
             challenger: Arc::new(crate::challenge::Challenger::local(crate::challenge::DEFAULT_BITS)),
             bots: Arc::default(),
+            front: Arc::default(),
+            edge_cache: Arc::default(),
             images: None,
             cache: None,
             vouches: Arc::new(crate::visitor::Vouches::local()),
@@ -331,7 +340,38 @@ impl Entry {
     }
 }
 
-pub async fn handle(
+pub async fn handle(req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
+    // What CloudFront may keep of an answer is said last, on the answer as it leaves, whatever
+    // made it (`edge_cache.rs`): one that nothing marked is kept nowhere. Only while the switch
+    // is on, and only for what CloudFront would store at all, a GET's or a HEAD's.
+    let through_edge = entry == Entry::Https && proxy.edge_cache.on() && matches!(*req.method(), Method::GET | Method::HEAD) && proxy.front.sent(&req, peer);
+    let mut response = compressed(req, proxy, peer, entry).await?;
+    if through_edge {
+        crate::edge_cache::finish(&mut response);
+    }
+    Ok(response)
+}
+
+/// A request's answer, compressed for a client that takes it.
+async fn compressed(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
+    // An answer the app sent as it is goes out compressed to a client that takes it, as Vercel's CDN
+    // sends it (`compress.rs`). A schedule's run has no client to send it to.
+    let accepts = match entry {
+        Entry::Schedule => crate::compress::Accepts::NONE,
+        _ => crate::compress::accepts(req.headers()),
+    };
+    if !accepts.any() {
+        return answer_request(req, proxy, peer, entry).await;
+    }
+    let method = req.method().clone();
+    let wire = Arc::new(crate::compress::Wire::default());
+    req.extensions_mut().insert(wire.clone());
+    let response = answer_request(req, proxy, peer, entry).await?;
+    Ok(crate::compress::response(accepts, &method, response, &wire))
+}
+
+/// A client's request, answered as the app and the deployment's rules say.
+async fn answer_request(
     mut req: Request<Incoming>,
     proxy: Arc<Proxy>,
     peer: SocketAddr,
@@ -355,6 +395,21 @@ pub async fn handle(
         }
         _ => None,
     };
+    // Through CloudFront (`front.rs`): from here on the request is the viewer's, their address,
+    // the host they asked for and their fingerprint; the edge's headers never reach the app.
+    let edge = match (&run, entry) {
+        (None, Entry::Https) => proxy.front.take(&mut req, peer),
+        _ => None,
+    };
+    let peer = edge.as_ref().map_or(peer, |viewer| viewer.addr);
+    // Let's Encrypt asks on port 80 and follows CloudFront's redirect to HTTPS: a custom domain
+    // whose DNS points at CloudFront is still answered here (the secret never goes over HTTP).
+    if edge.is_some()
+        && let Some(response) = acme_challenge(&req, &proxy).await
+    {
+        crate::spend::ledger().edge_request(&crate::spend::Owner::new("", "", crate::spend::ledger().region()), None, 512, 512);
+        return Ok(response);
+    }
     // One host per request: an HTTP/2 `:authority` (or an absolute-form target) naming another
     // host than `Host` is refused, as RFC 9113 §8.3.1 has them agree. Otherwise the vouch, the
     // shield and routing could each read a different one: a vouch from one project, sent to it
@@ -369,7 +424,14 @@ pub async fn handle(
     if run.is_none()
         && let Some(blocked) = proxy.shield.request(peer.ip(), &request_host(&req), || proxy.registry.project_of(&request_host(&req)).map(|p| p.0))
     {
-        return Ok(refused_by_shield(blocked));
+        let mut response = refused_by_shield(blocked);
+        if edge.is_some() {
+            // CloudFront bills it all the same: the install's, as the zone's dearest. The
+            // connection is the edge's, shared with other viewers: it stays open.
+            crate::spend::ledger().edge_request(&crate::spend::Owner::new("", "", crate::spend::ledger().region()), None, 512, 512);
+            response.headers_mut().remove(hyper::header::CONNECTION);
+        }
+        return Ok(response);
     }
     // A function's call to its own project, with the visitor's headers copied (Astro's edge
     // middleware): from here on it is the visitor's, as on Vercel (`visitor.rs`).
@@ -388,6 +450,11 @@ pub async fn handle(
     let mut log = AccessLog::new(&req, peer);
     log.entry = entry;
     log.ja4 = req.extensions().get::<Ja4>().map(|j| j.0.clone());
+    if let Some(viewer) = edge {
+        log.via = Some("cloudfront");
+        log.edge_request = viewer.edge_id;
+        log.conn_seq = req.extensions().get::<crate::front::ConnSeq>().map(|s| s.0);
+    }
     if let Some(response) = oversized_head(&req) {
         log.host = normalize_host(&request_host(&req));
         return Ok(log.finish_now(response, "headers_too_large"));
@@ -531,6 +598,7 @@ pub async fn handle(
     log.deployment = target.deployment.clone();
     log.project = target.project.clone();
     log.region = target.region.clone();
+    log.edge_on = proxy.edge_cache.keeps(&target.project);
     log.spend_begin();
     log.function = target.pool.as_ref().map(|pool| FunctionLog::of(pool.config()));
     // A browser's answer to the challenge: before the firewall, which would challenge it again.
@@ -555,10 +623,16 @@ pub async fn handle(
             false => None,
         };
         if let Some(response) = screen(&proxy, &target.project, &target.environment, &head, peer, entry, target_path.as_deref(), &mut log) {
+            // The firewall's own answer is this visitor's alone.
+            log.edge_veto = Some("firewall");
             return Ok(log.finish_now(response, "firewall"));
         }
     }
     // Deployment protection, before anything of the deployment's runs. Never on the tester's port.
+    // What a visitor let in is answered is never CloudFront's to keep for the next one.
+    if target.protection.is_some() {
+        log.edge_veto = Some("protection");
+    }
     if entry == Entry::Https
         && let Some(gate) = &target.protection
         && let Err((response, outcome)) = guard(gate, &head, peer, &mut log)
@@ -1308,6 +1382,9 @@ struct AccessLog {
     /// take compressed, and what it got.
     accept_encoding: Option<String>,
     encoding: Option<String>,
+    /// What went out when the router compressed the answer (`compress.rs`): reported in place of
+    /// `encoding` and `bytes_out`, which stay the app's own.
+    wire: Option<Arc<crate::compress::Wire>>,
     started: Instant,
     attempts: u32,
     /// Time spent waiting for a worker, over all attempts.
@@ -1368,6 +1445,20 @@ struct AccessLog {
     /// Run by another router (`relay.rs`): what crossed to it and back is the project's, between
     /// regions, as a worker's tunnel from there would have been.
     relayed: bool,
+    /// `cloudfront` for a request that came through the install's distribution (`front.rs`), with
+    /// CloudFront's id for it and which request it was on the edge's connection.
+    via: Option<&'static str>,
+    edge_request: Option<String>,
+    conn_seq: Option<u32>,
+    /// Whether CloudFront may keep this project's answers at all (`edge_cache::Switch`).
+    edge_on: bool,
+    /// Why it keeps nothing of this request's answer whatever the answer says: the router looked
+    /// at the request itself (`firewall`, `protection`, a `rule` that asks about a cookie or a
+    /// header), and would look at the next visitor's too.
+    edge_veto: Option<&'static str>,
+    /// What it may keep of the answer, where the router knows every visitor asking this gets the
+    /// same: one of the deployment's files, or a function's answer the response cache holds.
+    edge_keep: Option<crate::edge_cache::Keep>,
 }
 
 /// What the access log says about the function that served a request.
@@ -1417,6 +1508,7 @@ impl AccessLog {
             agent,
             accept_encoding: header_text(req.headers(), ACCEPT_ENCODING),
             encoding: None,
+            wire: req.extensions().get::<Arc<crate::compress::Wire>>().cloned(),
             started: Instant::now(),
             attempts: 0,
             queue: Duration::ZERO,
@@ -1448,6 +1540,12 @@ impl AccessLog {
             written: false,
             quiet: false,
             relayed: false,
+            via: None,
+            edge_request: None,
+            conn_seq: None,
+            edge_on: false,
+            edge_veto: None,
+            edge_keep: None,
         }
     }
 
@@ -1471,6 +1569,7 @@ impl AccessLog {
             agent: None,
             accept_encoding: None,
             encoding: None,
+            wire: None,
             started: Instant::now(),
             attempts: 0,
             queue: Duration::ZERO,
@@ -1502,6 +1601,12 @@ impl AccessLog {
             written: true,
             quiet: false,
             relayed: false,
+            via: None,
+            edge_request: None,
+            conn_seq: None,
+            edge_on: false,
+            edge_veto: None,
+            edge_keep: None,
         }
     }
 
@@ -1509,8 +1614,25 @@ impl AccessLog {
     fn finish_now(mut self, mut response: Response<ResponseBody>, outcome: &str) -> Response<ResponseBody> {
         self.status = response.status().as_u16();
         self.tag(response.headers_mut());
+        if let Some(keep) = self.edge_keep.filter(|_| self.edge_ok()) {
+            response.extensions_mut().insert(keep);
+        }
         self.write(outcome);
         response
+    }
+
+    /// Whether CloudFront may keep an answer to this request, if the answer is one it may keep
+    /// (`edge_cache.rs`): it came through CloudFront, for a project the switch names, and nothing
+    /// looked at the request itself on its way: no firewall, protection or rule about the
+    /// visitor, no Routing Middleware, and no deployment named by the request (skew protection).
+    fn edge_ok(&self) -> bool {
+        self.via == Some("cloudfront")
+            && self.edge_on
+            && self.edge_veto.is_none()
+            && self.middleware.is_none()
+            && self.skew.is_none()
+            && self.schedule.is_none()
+            && matches!(self.method, Method::GET | Method::HEAD)
     }
 
     /// Name the deployment that answered, and the request's id in the access log, so a client's
@@ -1520,6 +1642,20 @@ impl AccessLog {
             headers.insert(DEPLOYMENT_HEADER, value);
         }
         headers.insert(REQUEST_ID, HeaderValue::from_str(&self.request_id).expect("hex is a valid header"));
+        // Through CloudFront, also whose answer it is: the tags a pause, a resume or a deploy
+        // drops CloudFront's stored copies by. Only the router says so: an app's own header of
+        // that name never stands, and nobody reaching a router directly is told.
+        headers.remove(EDGE_TAGS);
+        if self.via == Some("cloudfront") && !self.project.is_empty() {
+            let mut tags = forkrail_common::project_tag(&self.project);
+            if let Some(deployment) = self.deployment.as_deref() {
+                tags.push(',');
+                tags.push_str(&forkrail_common::deployment_tag(deployment));
+            }
+            if let Ok(value) = HeaderValue::from_str(&tags) {
+                headers.insert(EDGE_TAGS, value);
+            }
+        }
     }
 
     fn write(mut self, outcome: &str) {
@@ -1551,10 +1687,26 @@ impl AccessLog {
         }
     }
 
+    /// What went out to the client: the router's compression of the answer if it made one (all
+    /// but its last few bytes are out by the time the answer's end is logged), else the answer as
+    /// the app sent it.
+    fn sent(&self) -> (u64, Option<&str>) {
+        match self.wire.as_ref().and_then(|wire| wire.sent()) {
+            Some((coding, bytes)) => (bytes, Some(coding)),
+            None => (self.bytes_out, self.encoding.as_deref()),
+        }
+    }
+
     fn emit(&self, outcome: &str) {
-        if let Some(meter) = &self.meter {
+        let (bytes_out, encoding) = self.sent();
+        if self.via.is_some() {
+            // CloudFront's prices, by where the viewer is: what it sent them and what it sent
+            // here, each with a few hundred bytes of headers. The edge's connection costs nothing.
+            let zone = self.location.country.as_deref().and_then(forkrail_common::prices::Zone::of_country);
+            crate::spend::ledger().edge_request(&self.spend_owner(), zone, self.bytes_in.unwrap_or(0) + 512, bytes_out + 512);
+        } else if let Some(meter) = &self.meter {
             // Headers aren't in either count; a few hundred bytes each way is near enough to share by.
-            meter.served(&self.spend_owner(), self.bytes_in.unwrap_or(0) + self.bytes_out + 512);
+            meter.served(&self.spend_owner(), self.bytes_in.unwrap_or(0) + bytes_out + 512);
         }
         if self.relayed {
             let owner = crate::spend::Owner::new(&self.project, self.deployment.as_deref().unwrap_or_default(), &self.region);
@@ -1590,7 +1742,7 @@ impl AccessLog {
             proto = self.proto,
             agent = self.agent.as_deref(),
             accept_encoding = self.accept_encoding.as_deref(),
-            encoding = self.encoding.as_deref(),
+            encoding,
             status = self.status,
             outcome,
             attempts = self.attempts,
@@ -1599,7 +1751,7 @@ impl AccessLog {
             total_ms = ms(self.started.elapsed()),
             worker_ms,
             bytes_in = self.bytes_in,
-            bytes_out = self.bytes_out,
+            bytes_out,
             worker = self.worker.as_deref(),
             mem_kb = self.mem_kb,
             cpu_us = self.cpu_us,
@@ -1627,6 +1779,9 @@ impl AccessLog {
             max_duration_s = self.function.as_ref().map(|f| f.max_duration_s),
             lines_dropped = Some(dropped.lines).filter(|&n| n > 0),
             calls_dropped = Some(dropped.calls).filter(|&n| n > 0),
+            via = self.via,
+            edge_request = self.edge_request.as_deref(),
+            conn_seq = self.conn_seq,
             "request"
         );
     }
@@ -2012,28 +2167,36 @@ const ACME_CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 
 /// Port 80: the key authorization of a custom domain's HTTP-01 challenge, from the store every
 /// router reads (so Let's Encrypt may reach either region); everything else as `redirect`.
+/// The answer to a Let's Encrypt HTTP-01 challenge, if the request is one (port 80, or HTTPS
+/// through CloudFront).
+async fn acme_challenge<B>(req: &Request<B>, proxy: &Proxy) -> Option<Response<ResponseBody>> {
+    let (Some(token), Some(challenges)) = (req.uri().path().strip_prefix(ACME_CHALLENGE_PATH), &proxy.challenges) else { return None };
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return None;
+    }
+    let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).map(normalize_host).unwrap_or_default();
+    // Only the table's custom domains, and only tokens shaped like Let's Encrypt's: anything
+    // else costs no read.
+    let found = if crate::acme::valid_token(token) && proxy.registry.is_custom_domain(&host) { challenges.get(token).await } else { None };
+    Some(match found {
+        Some(body) => {
+            info!(%host, token, "answered an HTTP challenge");
+            let mut response = Response::new(Full::new(body).map_err(|never| match never {}).boxed());
+            response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            response
+        }
+        None => error(StatusCode::NOT_FOUND, "no such challenge\n"),
+    })
+}
+
 pub async fn port80<B>(req: Request<B>, proxy: Arc<Proxy>, peer: SocketAddr) -> Response<ResponseBody> {
     if req.uri().path() != HEALTH_PATH
         && let Some(blocked) = proxy.shield.request(peer.ip(), &request_host(&req), || proxy.registry.project_of(&request_host(&req)).map(|p| p.0))
     {
         return refused_by_shield(blocked);
     }
-    if let (Some(token), Some(challenges)) = (req.uri().path().strip_prefix(ACME_CHALLENGE_PATH), &proxy.challenges)
-        && matches!(*req.method(), Method::GET | Method::HEAD)
-    {
-        let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).map(normalize_host).unwrap_or_default();
-        // Only the table's custom domains, and only tokens shaped like Let's Encrypt's: anything
-        // else costs no read.
-        let found = if crate::acme::valid_token(token) && proxy.registry.is_custom_domain(&host) { challenges.get(token).await } else { None };
-        return match found {
-            Some(body) => {
-                info!(%host, token, "answered an HTTP challenge");
-                let mut response = Response::new(Full::new(body).map_err(|never| match never {}).boxed());
-                response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-                response
-            }
-            None => error(StatusCode::NOT_FOUND, "no such challenge\n"),
-        };
+    if let Some(response) = acme_challenge(&req, &proxy).await {
+        return response;
     }
     // The firewall's IP blocks, persistent blocks and denying rules hold here too; anything else
     // it would do waits for the HTTPS request, and rate limits count that one only.
@@ -2143,6 +2306,10 @@ fn screen(
     let agent = head.headers.get(hyper::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let now = unix_now();
     let passed = proxy.challenger.passed(&head.headers, peer.ip(), agent, &log.host, now);
+    // Attack mode looks at every visitor: a copy CloudFront kept would answer without asking.
+    if proxy.shield.attack_mode(project) {
+        log.edge_veto = Some("firewall");
+    }
     // Attack mode challenges every visitor without a pass, before any rule; verified crawlers and
     // the system bypasses pass.
     if !passed && proxy.shield.attack_mode(project) && !proxy.shield.exempt(peer.ip(), &log.host, project) && !proxy.bots.verified(peer.ip()) {
@@ -2166,6 +2333,12 @@ fn screen(
         challenge_passed: passed,
         ja4: log.ja4.as_deref(),
     });
+    // A rule that could answer the next visitor of this URL differently (a block by address or
+    // country, a challenge): the answer is not CloudFront's to keep. A rule about the path
+    // alone and a rate limit leave it be (`Firewall::tells_visitors_apart`).
+    if log.edge_on && log.edge_veto.is_none() && proxy.firewalls.tells_visitors_apart(project, &request) {
+        log.edge_veto = Some("firewall");
+    }
     let Judged { decision, rule, held } = proxy.firewalls.judge(project, &request, true);
     if decision == Decision::Allow {
         return None;
@@ -2638,7 +2811,11 @@ async fn route(proxy: &Arc<Proxy>, target: &Target, head: &UpstreamHead, guarded
             }
             rules::Step::Mitigate { action, route, paused } => match mitigated(proxy, head, log, action, engine.rule_name(route)) {
                 Some(response) => return Routed::Done(response),
-                None => step = engine.resume(&request, routed_files, paused, rules::Resume::Next),
+                None => {
+                    // This visitor passed; the next may not.
+                    log.edge_veto = Some("rule");
+                    step = engine.resume(&request, routed_files, paused, rules::Resume::Next);
+                }
             },
         }
     };
@@ -2681,6 +2858,10 @@ async fn settle(
     statics: &Statics,
     decision: rules::Decision,
 ) -> Routed {
+    // A route asked about the visitor (a cookie, a header): the next one may be routed elsewhere.
+    if decision.varies {
+        log.edge_veto = Some("rule");
+    }
     let has_function = target.pool.is_some();
     let files: &(dyn Files + Sync) = match manifest {
         Some(manifest) => manifest.as_ref(),
@@ -2754,10 +2935,15 @@ async fn settle(
                     // Vercel's 304 for a file carries its caching headers alone, none of the routes'.
                     Some(served) if served.not_modified => {
                         log.function = None;
+                        log.edge_keep = status.is_none().then_some(crate::edge_cache::Keep::File);
                         Routed::Done(log_now(log, served.response, "static"))
                     }
                     Some(served) => {
                         log.function = None;
+                        // One of the deployment's own files, as the routes alone reached it: the
+                        // same for every visitor, so CloudFront may keep it (a page served with
+                        // a status, the 404 page, is the routers' to give).
+                        log.edge_keep = status.is_none().then_some(crate::edge_cache::Keep::File);
                         log.encoding = served.encoding.map(str::to_owned);
                         log.bytes_out = served.bytes;
                         let mut response = respond_headers(served.response, &headers, &transforms);
@@ -3336,8 +3522,9 @@ async fn external(proxy: &Proxy, head: UpstreamHead, body: ProxyBody, url: &str,
     };
     let (mut parts, upstream) = response.into_parts();
     strip_hop_by_hop(&mut parts.headers);
-    // An origin elsewhere may tag its answers too; Vercel reads the tags and doesn't pass them on.
-    parts.headers.remove(crate::cache::CACHE_TAG);
+    // An origin elsewhere may tag its answers too; Vercel reads the tags and doesn't pass them on
+    // (nor its CDN-Cache-Control, nor the platform's and Netlify's names for either).
+    crate::cache::platform_headers(&mut parts.headers);
     parts.version = client_version;
     effects.apply_over(&mut parts.status, &mut parts.headers);
     log.tag(&mut parts.headers);
@@ -4328,6 +4515,67 @@ mod tests {
         (Arc::new(Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None)), pool, dir)
     }
 
+    /// Requests one after another on one HTTP/1.1 connection from `peer` to the HTTPS entry, as
+    /// an edge of CloudFront sends them; each answer's status and headers.
+    async fn on_one_connection(proxy: Arc<Proxy>, peer: SocketAddr, requests: Vec<Request<Empty<Bytes>>>) -> Vec<(StatusCode, HeaderMap)> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req| handle(req, proxy.clone(), peer, Entry::Https));
+            let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server_io), service).await;
+        });
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io)).await.unwrap();
+        tokio::spawn(conn);
+        let mut answers = Vec::new();
+        for request in requests {
+            // A connection the router closed takes no more.
+            let Ok(response) = sender.send_request(request).await else { break };
+            answers.push((response.status(), response.headers().clone()));
+            let _ = response.into_body().collect().await;
+        }
+        answers
+    }
+
+    #[tokio::test]
+    async fn cloudfronts_requests_are_held_to_the_limits_as_their_viewers() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let (spawner, dir) = crate::pool::tests::hanging_spawner();
+        let pool = Pool::new(crate::pool::tests::single(), spawner);
+        let backend = crate::registry::Backend::Local(std::path::PathBuf::new());
+        let registry = Registry::new(None, backend, crate::pool::tests::single(), Some(pool.clone()), None);
+        let mut proxy = Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None);
+        proxy.front = Arc::new(crate::front::Front::new(SECRET).unwrap());
+        proxy.shield.set_settings(crate::shield::Settings { connections: 256, requests: 3, block_for: Duration::from_secs(60) });
+        let proxy = Arc::new(proxy);
+        let edge: SocketAddr = "130.176.88.10:40000".parse().unwrap();
+        let viewer = |address: &'static str| {
+            Request::get("/")
+                .header(HOST, "origin.forkrail.com")
+                .header(crate::front::SECRET_HEADER, SECRET)
+                .header(crate::front::HOST_HEADER, "app.test")
+                .header("cloudfront-viewer-address", address)
+                .body(Empty::<Bytes>::new())
+                .unwrap()
+        };
+        // Five viewers, one request each, on the edge's one connection: none is over the limit
+        // of three an address.
+        let many: Vec<_> = (1..=5).map(|i| viewer(["203.0.113.1:1", "203.0.113.2:1", "203.0.113.3:1", "203.0.113.4:1", "203.0.113.5:1"][i - 1])).collect();
+        let answers = on_one_connection(proxy.clone(), edge, many).await;
+        assert_eq!(answers.len(), 5);
+        assert!(answers.iter().all(|(status, _)| *status != StatusCode::TOO_MANY_REQUESTS), "{answers:?}");
+        // One viewer past the limit is refused, and the edge's connection stays open for others.
+        let one: Vec<_> = (0..5).map(|_| viewer("198.51.100.7:1")).collect();
+        let answers = on_one_connection(proxy.clone(), edge, one).await;
+        assert_eq!(answers.len(), 5, "{answers:?}");
+        let refused: Vec<_> = answers.iter().filter(|(s, _)| *s == StatusCode::TOO_MANY_REQUESTS).collect();
+        assert!(!refused.is_empty(), "{answers:?}");
+        assert!(refused.iter().all(|(_, h)| !h.contains_key(hyper::header::CONNECTION)));
+        // Without the secret, the edge is just another address: its own count, and it's at it.
+        let plain: Vec<_> = (0..5).map(|_| Request::get("/").header(HOST, "app.test").body(Empty::<Bytes>::new()).unwrap()).collect();
+        let answers = on_one_connection(proxy.clone(), "130.176.88.11:40000".parse().unwrap(), plain).await;
+        assert!(answers.iter().any(|(s, _)| *s == StatusCode::TOO_MANY_REQUESTS), "{answers:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A client's HTTP/1.1 request through `handle`, as the tester's port serves it. Returns the
     /// request, the client's connection and the router's side of it.
     async fn client_request(
@@ -4477,6 +4725,69 @@ mod tests {
         })
     }
 
+    #[test]
+    fn an_answer_on_its_way_out_through_cloudfront_says_whose_it_is() {
+        let mut log = AccessLog::spent();
+        log.request_id = "0a1b2c3d".into();
+        log.project = "shop".into();
+        log.deployment = Some("ab12cd34".into());
+        // Straight to a client: no tags, and what an app called so itself is taken off.
+        let mut headers = HeaderMap::new();
+        headers.insert(EDGE_TAGS, HeaderValue::from_static("p:someone-else"));
+        log.tag(&mut headers);
+        assert!(!headers.contains_key(EDGE_TAGS));
+        assert!(headers.contains_key(REQUEST_ID));
+        // Through CloudFront: the project's tag and the deployment's, and only the router's.
+        log.via = Some("cloudfront");
+        headers.insert(EDGE_TAGS, HeaderValue::from_static("p:someone-else"));
+        log.tag(&mut headers);
+        assert_eq!(headers.get_all(EDGE_TAGS).iter().collect::<Vec<_>>(), ["p:shop,d:ab12cd34"]);
+        // An answer with no deployment behind it (a paused project's page): the project's alone.
+        log.deployment = None;
+        log.tag(&mut headers);
+        assert_eq!(headers[EDGE_TAGS], "p:shop");
+        // A host no project has: nobody's to name.
+        log.project.clear();
+        log.tag(&mut headers);
+        assert!(!headers.contains_key(EDGE_TAGS));
+    }
+
+    /// `AccessLog::edge_ok`: the mark reaches the answer only when nothing on the request's way
+    /// looked at the visitor (`edge_cache.rs` turns it into `Cache-Control` as the answer leaves).
+    #[test]
+    fn only_an_answer_nothing_looked_at_the_visitor_for_is_cloudfronts_to_keep() {
+        use crate::edge_cache::Keep;
+        let through = || {
+            let mut log = AccessLog::spent();
+            log.project = "shop".into();
+            log.via = Some("cloudfront");
+            log.edge_on = true;
+            log.edge_keep = Some(Keep::File);
+            log
+        };
+        let kept = |log: AccessLog| log.finish_now(empty(StatusCode::OK), "static").extensions().get::<Keep>().copied();
+        assert_eq!(kept(through()), Some(Keep::File));
+        let changed = |change: fn(&mut AccessLog)| {
+            let mut log = through();
+            change(&mut log);
+            kept(log)
+        };
+        // Straight to a client, or a project the switch doesn't name.
+        assert_eq!(changed(|log| log.via = None), None);
+        assert_eq!(changed(|log| log.edge_on = false), None);
+        // The router looked at the request itself: the firewall (attack mode too), protection, a
+        // route about a cookie or a header, Routing Middleware, a deployment the request named.
+        assert_eq!(changed(|log| log.edge_veto = Some("firewall")), None);
+        assert_eq!(changed(|log| log.edge_veto = Some("protection")), None);
+        assert_eq!(changed(|log| log.edge_veto = Some("rule")), None);
+        assert_eq!(changed(|log| log.middleware = Some("next")), None);
+        assert_eq!(changed(|log| log.skew = Some("pinned")), None);
+        // Nothing CloudFront would store, and nothing the router marked.
+        assert_eq!(changed(|log| log.method = Method::POST), None);
+        assert_eq!(changed(|log| log.edge_keep = None), None);
+        assert_eq!(changed(|log| log.edge_keep = Some(Keep::For(30))), Some(Keep::For(30)));
+    }
+
     #[tokio::test]
     async fn a_request_for_a_deployment_run_in_another_region_runs_on_that_router() {
         let (west, west_pool, east, dir) = two_routers("xa-west-1", "xa-east-1", "dpl").await;
@@ -4587,5 +4898,84 @@ mod tests {
         assert_eq!(location(Some("35.172.209.138"), "/_forkrail/health"), (200, None));
         assert_eq!(location(Some("pyapp.forkrail.com"), "/_forkrail/health"), (200, None));
         assert_eq!(location(Some("pyapp.forkrail.com"), "/_forkrail/health?x=1"), (200, None));
+    }
+
+    #[tokio::test]
+    async fn a_compressed_answers_line_gives_what_went_out() {
+        let mut log = AccessLog::spent();
+        log.bytes_out = 50_000;
+        log.encoding = None;
+        assert_eq!(log.sent(), (50_000, None));
+        // Not compressed (the app's own gzip): the app's bytes and coding.
+        let wire = Arc::new(crate::compress::Wire::default());
+        log.wire = Some(wire.clone());
+        log.encoding = Some("gzip".into());
+        assert_eq!(log.sent(), (50_000, Some("gzip")));
+        // Compressed by the router: what went out.
+        let page = Bytes::from("<p>a row of the page</p>".repeat(2_000));
+        let mut response = Response::new(Full::new(page.clone()).map_err(|never| match never {}).boxed());
+        response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        let accepts = crate::compress::Accepts { brotli: true, gzip: true };
+        let sent = crate::compress::response(accepts, &Method::GET, response, &wire).into_body().collect().await.unwrap().to_bytes();
+        log.encoding = None;
+        log.bytes_out = page.len() as u64;
+        assert_eq!(log.sent(), (sent.len() as u64, Some("br")));
+    }
+
+    /// A page through `handle`, as the tester's port serves it, from a worker whose app sends it as
+    /// it is: compressed for a client that takes it, as the app sent it for one that doesn't.
+    #[tokio::test]
+    async fn an_apps_page_goes_out_compressed_to_a_client_that_takes_it() {
+        use std::io::Read as _;
+        let page: &'static [u8] = Box::leak((0..4000).map(|i| format!("<li class=\"flex gap-2\">item {i}</li>")).collect::<String>().into_bytes().into_boxed_slice());
+        let (proxy, pool, dir) = router();
+        let ask = |accept: Option<&'static str>| {
+            let proxy = proxy.clone();
+            tokio::spawn(async move {
+                let (client_io, server_io) = tokio::io::duplex(1 << 20);
+                let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |req| handle(req, proxy.clone(), peer, Entry::Tester));
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server_io), service).await;
+                });
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io)).await.unwrap();
+                tokio::spawn(conn);
+                let mut request = Request::get("/").header(HOST, "app.test");
+                if let Some(accept) = accept {
+                    request = request.header(ACCEPT_ENCODING, accept);
+                }
+                let response = sender.send_request(request.body(Empty::<Bytes>::new()).unwrap()).await.unwrap();
+                let (parts, body) = response.into_parts();
+                (parts.headers, body.collect().await.unwrap().to_bytes())
+            })
+        };
+        let worker = |pool: Arc<Pool>| async move {
+            let preface = loop {
+                if let Some(p) = crate::pool::tests::spawned(&pool).pop() {
+                    break p;
+                }
+                crate::pool::tests::settle().await;
+            };
+            pool.claim(&preface.worker_id, &preface.token).unwrap();
+            pool.register(&preface, answering(200, &[("content-type", "text/html; charset=utf-8"), ("etag", "\"v1\"")], page).await, None);
+        };
+
+        let request = ask(Some("gzip, deflate, br, zstd"));
+        worker(pool.clone()).await;
+        let (headers, body) = request.await.unwrap();
+        assert_eq!(headers[CONTENT_ENCODING], "br");
+        assert_eq!(headers[hyper::header::VARY], "accept-encoding");
+        assert_eq!(headers[hyper::header::ETAG], "W/\"v1\"");
+        let mut decoded = Vec::new();
+        brotli::Decompressor::new(&body[..], 4096).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, page);
+        assert!(body.len() * 10 < page.len(), "{} of {} bytes", body.len(), page.len());
+
+        let request = ask(None);
+        worker(pool.clone()).await;
+        let (headers, body) = request.await.unwrap();
+        assert!(!headers.contains_key(CONTENT_ENCODING) && headers[hyper::header::ETAG] == "\"v1\"");
+        assert_eq!(&body[..], page);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

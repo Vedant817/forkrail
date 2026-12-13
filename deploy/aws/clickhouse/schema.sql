@@ -149,6 +149,15 @@ ALTER TABLE forkrail.requests
 ALTER TABLE forkrail.requests
     ADD COLUMN IF NOT EXISTS cache LowCardinality(String);
 
+-- Added 2026-12-10 (not applied yet): requests that came through the install's CloudFront
+-- distribution (crates/router/src/front.rs): `via` says `cloudfront`, `edge_request` is CloudFront's
+-- id for it (x-amz-cf-id, as its own logs name it), and `conn_seq` which request it was on the
+-- edge's connection to the router (1 = a new connection). Empty and null for everything else.
+ALTER TABLE forkrail.requests
+    ADD COLUMN IF NOT EXISTS via LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS edge_request String CODEC(ZSTD(1)),
+    ADD COLUMN IF NOT EXISTS conn_seq Nullable(UInt32);
+
 -- One row per Lambda invocation (a worker), with what the router and the worker knew of it.
 CREATE TABLE IF NOT EXISTS forkrail.invocations
 (

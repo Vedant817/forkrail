@@ -162,52 +162,92 @@ fn machine() -> String {
     named.filter(|n| !n.is_empty()).or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_else(|| "a terminal".to_owned())
 }
 
-/// `forkrail login [URL]`.
-pub async fn login(url: Option<String>, no_browser: bool) -> Result<()> {
+/// Forkrail Cloud's dashboard: where a login goes when nothing names another install.
+pub const CLOUD: &str = "https://dashboard.forkrail.com";
+
+/// The dashboard a login goes to: the one named, else `FORKRAIL_API`, else the one signed in to
+/// last, else Forkrail Cloud's.
+pub fn dashboard_for(url: Option<String>) -> Result<String> {
     let saved = load()?;
-    let api = match url.or_else(|| std::env::var(API_ENV).ok().filter(|v| !v.is_empty())).or_else(|| saved.as_ref().map(|s| s.api.clone())) {
-        Some(url) => clean_api(&url)?,
-        None => bail!("which install? Name its dashboard: forkrail login https://dashboard.example.com"),
-    };
+    let named = url.or_else(|| std::env::var(API_ENV).ok().filter(|v| !v.is_empty())).or_else(|| saved.map(|s| s.api));
+    clean_api(named.as_deref().unwrap_or(CLOUD))
+}
+
+/// A login under way: the secret this machine keeps, and what the person opens and checks.
+pub struct Pending {
+    pub api: String,
+    device_code: String,
+    pub user_code: String,
+    pub verify_url: String,
+    pub every: Duration,
+    pub until: Instant,
+}
+
+/// Ask `api` to begin a login for this machine.
+pub async fn begin(api: &str) -> Result<Pending> {
     let http = Http::new()?;
-    let post = |path: &'static str, body: Value| {
-        let (http, url) = (&http, format!("{api}/api/v1/{path}"));
-        async move { http.exchange(Method::POST, &url, &[("content-type", "application/json")], Some(Bytes::from(body.to_string()))).await.with_context(|| format!("asking {url}")) }
-    };
-    let (status, body) = post("login", json!({ "name": machine() })).await?;
+    let url = format!("{api}/api/v1/login");
+    let (status, body) = http.exchange(Method::POST, &url, &[("content-type", "application/json")], Some(Bytes::from(json!({ "name": machine() }).to_string()))).await.with_context(|| format!("asking {url}"))?;
     if status != 200 {
         bail!("{api} didn't begin a login: {}", refusal(status, &body));
     }
     let begun: Begun = serde_json::from_slice(&body).with_context(|| format!("{api} isn't a forkrail dashboard, or is an older one"))?;
+    Ok(Pending {
+        api: api.to_owned(),
+        device_code: begun.device_code,
+        user_code: begun.user_code,
+        verify_url: begun.verify_url,
+        every: Duration::from_secs(begun.interval.clamp(1, 30)),
+        until: Instant::now() + Duration::from_secs(if begun.expires_in == 0 { 600 } else { begun.expires_in }),
+    })
+}
+
+/// Ask once whether the login was approved: the login, kept on this machine, and the person's
+/// role, once it was; None while nobody has answered.
+pub async fn poll(pending: &Pending) -> Result<Option<(Saved, String)>> {
+    if Instant::now() > pending.until {
+        bail!("nobody approved the login in time: begin it again");
+    }
+    let url = format!("{}/api/v1/login/token", pending.api);
+    let body = Bytes::from(json!({ "device_code": pending.device_code }).to_string());
+    // A lost answer is asked for again: the dashboard gives the same token until it's used.
+    let Ok((status, body)) = Http::new()?.exchange(Method::POST, &url, &[("content-type", "application/json")], Some(body)).await else { return Ok(None) };
+    let granted: Granted = match status {
+        200 => serde_json::from_slice(&body).context("reading the dashboard's answer")?,
+        202 | 500..=599 | 429 => return Ok(None),
+        _ => bail!("{}", refusal(status, &body)),
+    };
+    let saved = Saved { api: pending.api.clone(), token: granted.token, login: granted.user.login, team: granted.team };
+    save(&saved)?;
+    Ok(Some((saved, granted.user.role)))
+}
+
+/// `forkrail login [URL]`.
+pub async fn login(url: Option<String>, no_browser: bool) -> Result<()> {
+    let api = dashboard_for(url)?;
+    let pending = begin(&api).await?;
     eprintln!();
     eprintln!("  To sign this terminal in, open:");
     eprintln!();
-    eprintln!("      {}", begun.verify_url);
+    eprintln!("      {}", pending.verify_url);
     eprintln!();
-    eprintln!("  and check that the page shows this code:  {}", begun.user_code);
+    eprintln!("  and check that the page shows this code:  {}", pending.user_code);
     eprintln!();
-    if !no_browser && crate::github::open_browser(&begun.verify_url) {
+    if !no_browser && crate::github::open_browser(&pending.verify_url) {
         eprintln!("  (opened in your browser)");
         eprintln!();
     }
-    let every = Duration::from_secs(begun.interval.clamp(1, 30));
-    let until = Instant::now() + Duration::from_secs(if begun.expires_in == 0 { 600 } else { begun.expires_in });
-    let granted: Granted = loop {
-        tokio::time::sleep(every).await;
-        if Instant::now() > until {
+    let (saved, role) = loop {
+        tokio::time::sleep(pending.every).await;
+        if Instant::now() > pending.until {
             bail!("nobody answered in time: run `forkrail login` again");
         }
-        // A lost answer is asked for again: the dashboard gives the same token until it's used.
-        let Ok((status, body)) = post("login/token", json!({ "device_code": begun.device_code })).await else { continue };
-        match status {
-            200 => break serde_json::from_slice(&body).context("reading the dashboard's answer")?,
-            202 | 500..=599 | 429 => continue,
-            _ => bail!("{}", refusal(status, &body)),
+        if let Some(signed) = poll(&pending).await? {
+            break signed;
         }
     };
-    let saved = Saved { api: api.clone(), token: granted.token, login: granted.user.login, team: granted.team };
-    let path = save(&saved)?;
-    let role = if granted.user.role.is_empty() { String::new() } else { format!(" ({})", granted.user.role) };
+    let path = path().context(config::NOWHERE)?;
+    let role = if role.is_empty() { String::new() } else { format!(" ({role})") };
     log(&format!("signed in to {api} as {}{role}, in {}", saved.login, if saved.team.is_empty() { "its team" } else { saved.team.as_str() }));
     log(&format!("kept in {}; `forkrail logout` signs this terminal out", path.display()));
     Ok(())

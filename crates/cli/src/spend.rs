@@ -247,6 +247,18 @@ pub fn apply(routes: &mut Routes, op: &SpendOp, now: &str, reserved: &BTreeMap<S
     Ok((paused, resumed))
 }
 
+/// Note what each paused project's function had reserved, where its pause doesn't say yet (one
+/// said a second time keeps what the first found: by then the function is at 0).
+fn note_reserved(routes: &mut Routes, found: &BTreeMap<String, u32>) {
+    for (project, n) in found {
+        if let Some(pause) = routes.projects.get_mut(project).and_then(|p| p.spend.as_mut()).and_then(|s| s.paused.as_mut())
+            && pause.reserved.is_none()
+        {
+            pause.reserved = Some(*n);
+        }
+    }
+}
+
 /// The default budget's next step: $10 more up to $100, then a quarter more (to the dollar).
 pub fn step_up(budget_n: i64) -> i64 {
     const DOLLAR: i64 = 1_000_000_000;
@@ -261,31 +273,24 @@ pub fn default_install() -> InstallSpend {
     InstallSpend { budget_n: (DEFAULT_INSTALL_DOLLARS * NANO) as i64, auto: true, stepped: None }
 }
 
-/// Do `op`: change the table, then what AWS holds (functions' reserved concurrency).
+/// Do `op`: change the table, then what AWS holds (functions' reserved concurrency, and what
+/// CloudFront stored for a project that was paused or resumed).
 pub async fn run(ctx: &Ctx, op: SpendOp) -> Result<View> {
     for project in op.projects() {
         crate::deploy::check_project(project)?;
     }
     let now = crate::state::now_rfc3339();
-    // What a pause will set to 0, so a resume puts it back.
+    // What a pause will set to 0, so a resume puts it back: known beforehand only when the guard
+    // set it to 0 already, and said what it was. Otherwise it's read once the pause is written
+    // (below): the routers stop answering for the project by the table, and reading each
+    // function's setting first kept them answering a second or two longer.
     let mut reserved = BTreeMap::new();
     if let SpendOp::Paused { project, reserved: Some(n), .. } = &op {
-        // The guard set it to 0 already, and said what it was.
         reserved.insert(project.clone(), *n);
-    } else if matches!(op, SpendOp::Pause { .. } | SpendOp::Paused { .. }) {
-        let home = &ctx.lambda_in(&ctx.install.home_region).client;
-        for project in op.projects() {
-            let function = forkrail_common::install::function_name(project);
-            if let Ok(out) = home.get_function_concurrency().function_name(&function).send().await
-                && let Some(n) = out.reserved_concurrent_executions().filter(|n| *n > 0)
-            {
-                reserved.insert(project.to_owned(), n as u32);
-            }
-        }
     }
     let mut moved: Moved = (Vec::new(), Vec::new());
     let mut raised: Option<(i64, i64)> = None;
-    let routes = match op.changes() {
+    let mut routes = match op.changes() {
         false => ctx.store.get::<Routes>(ROUTES_KEY).await?.map(|(r, _)| r).unwrap_or_default(),
         true => {
             ctx.store
@@ -304,6 +309,47 @@ pub async fn run(ctx: &Ctx, op: SpendOp) -> Result<View> {
         }
     };
     let (paused, resumed) = moved;
+    // With CloudFront in front of the routers, what it stored for these projects goes (edge.rs):
+    // a paused project's copies would be served on without a router being asked, and a resumed
+    // one's "paused" answer may be stored. For every project a pause or resume named too, changed
+    // or not: one whose call failed here comes back (the queue's again, or the person's) and is
+    // put right then. The first call is made here, the moment the table says so and before the
+    // functions' concurrency (seconds in every region, during which CloudFront would serve the
+    // copy on); the second after it.
+    let edge = match matches!(op, SpendOp::Pause { .. } | SpendOp::Paused { .. } | SpendOp::Resume { .. }) {
+        true => Some(crate::edge::Dropping::start(ctx, crate::edge::changed(op.projects(), &paused, resumed.iter().map(|(p, _)| p.as_str()))).await),
+        false => None,
+    };
+    // What each paused function's reserved concurrency is, before it's set to 0: noted in its
+    // pause, for the resume. Read now, with the routers already turning its requests away.
+    let mut found = BTreeMap::new();
+    if matches!(op, SpendOp::Pause { .. } | SpendOp::Paused { .. }) {
+        let home = &ctx.lambda_in(&ctx.install.home_region).client;
+        for project in paused.iter().filter(|p| !reserved.contains_key(*p)) {
+            let function = forkrail_common::install::function_name(project);
+            if let Ok(out) = home.get_function_concurrency().function_name(&function).send().await
+                && let Some(n) = out.reserved_concurrent_executions().filter(|n| *n > 0)
+            {
+                found.insert(project.clone(), n as u32);
+            }
+        }
+    }
+    if !found.is_empty() {
+        let noted = ctx
+            .store
+            .update::<Routes, _>(ROUTES_KEY, |routes| {
+                let mut routes = routes.unwrap_or_default();
+                note_reserved(&mut routes, &found);
+                Ok(routes)
+            })
+            .await;
+        match noted {
+            Ok(with) => routes = with,
+            // The pause stands and its functions are still stopped below; only what a resume puts
+            // back is lost, and said.
+            Err(e) => eprintln!("==> spend: the reserved concurrency of {} wasn't noted in the pause, so a resume won't put it back: {e:#}", found.keys().cloned().collect::<Vec<_>>().join(", ")),
+        }
+    }
     if !paused.is_empty() || !resumed.is_empty() {
         let regions = regions(ctx).await?;
         for project in &paused {
@@ -312,6 +358,9 @@ pub async fn run(ctx: &Ctx, op: SpendOp) -> Result<View> {
         for (project, before) in &resumed {
             concurrency(ctx, &regions, project, before.map(|n| n as i32)).await;
         }
+    }
+    if let Some(edge) = edge {
+        edge.finish(ctx).await?;
     }
     if let (SpendOp::MonthEnd { month, spent_n }, Some((from, to))) = (&op, raised) {
         // The default grew: the team hears what next month's is.
@@ -381,6 +430,26 @@ mod tests {
         apply(&mut routes, &SpendOp::SetInstall { dollars: 50.0 }, "t", &none()).unwrap();
         apply(&mut routes, &SpendOp::Start, "t", &none()).unwrap();
         assert_eq!((view(&routes).install_dollars, view(&routes).install_auto), (Some(50.0), false));
+    }
+
+    /// `note_reserved`: what a pause's function had reserved is read after the pause is written,
+    /// and noted where the pause doesn't say yet.
+    #[test]
+    fn a_pause_is_told_afterwards_what_its_function_had_reserved() {
+        let mut routes = Routes::default();
+        apply(&mut routes, &SpendOp::Pause { projects: vec!["a".into(), "b".into()] }, "t1", &none()).unwrap();
+        let reserved = |routes: &Routes, project: &str| routes.projects[project].spend.as_ref().unwrap().paused.as_ref().unwrap().reserved;
+        assert_eq!((reserved(&routes, "a"), reserved(&routes, "b")), (None, None));
+        note_reserved(&mut routes, &BTreeMap::from([("a".to_owned(), 5), ("gone".to_owned(), 3)]));
+        assert_eq!((reserved(&routes, "a"), reserved(&routes, "b")), (Some(5), None));
+        assert!(!routes.projects.contains_key("gone"), "a project the table doesn't have gets no entry");
+        // What the first pause noted stands: a pause said again reads 0, or what someone set since.
+        note_reserved(&mut routes, &BTreeMap::from([("a".to_owned(), 9)]));
+        assert_eq!(reserved(&routes, "a"), Some(5));
+        // Resumed in between: nothing to note it in.
+        apply(&mut routes, &SpendOp::Resume { projects: Some(vec!["b".into()]), keep: Vec::new() }, "t2", &none()).unwrap();
+        note_reserved(&mut routes, &BTreeMap::from([("b".to_owned(), 2)]));
+        assert!(routes.projects.get("b").and_then(|p| p.spend.as_ref()).and_then(|s| s.paused.as_ref()).is_none());
     }
 
     #[test]

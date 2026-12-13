@@ -114,6 +114,17 @@ pub struct Ledger {
     #[serde(default)]
     pub since: Option<u64>,
     pub projects: BTreeMap<String, LedgerProject>,
+    /// Each meter's month in all (every project's): None from a router that doesn't say, or
+    /// couldn't read them.
+    #[serde(default)]
+    pub meters: Option<BTreeMap<String, MeterSum>>,
+}
+
+/// A meter's month: what it came to, and how much of it (requests, bytes, MB-ms).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeterSum {
+    pub cost_n: Nanos,
+    pub quantity: u64,
 }
 
 impl Ledger {
@@ -168,7 +179,8 @@ pub fn freshest(ledgers: Vec<Ledger>, month: u32) -> Option<Ledger> {
 /// accelerator's too), S3 and KMS requests (the ledger), and what's kept in S3, the registry and
 /// the tables, with the tables' units (forkrail's own, `own.rs`). Fixed costs (instance hours,
 /// disks, snapshots, addresses, keys, CPU credits, alarms, metrics) aren't in budgets, so they're
-/// left out of the comparison.
+/// left out of the comparison. (An install that counts its whole account's bill holds every
+/// line against the count instead, class by class: `account.rs`.)
 pub fn metered(usage_type: &str) -> bool {
     let u = usage_type;
     if u.contains("Lambda-Web-") || u.contains("Lambda-Storage") || u.contains("Provisioned") {
@@ -351,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_gap_is_more_than_noise() {
-        let ledger = Ledger { at: 1, month: 202611, since: Some(month_start(202611)), projects: [("shop".to_owned(), LedgerProject { total_n: 9 * D, fn_n: 5 * D })].into() };
+        let ledger = Ledger { at: 1, month: 202611, since: Some(month_start(202611)), projects: [("shop".to_owned(), LedgerProject { total_n: 9 * D, fn_n: 5 * D })].into(), meters: None };
         let floor: BTreeMap<String, Nanos> = [("shop".to_owned(), 5 * D + D / 2), ("blog".to_owned(), 2 * D), ("tiny".to_owned(), D / 2)].into();
         let g = gaps(&floor, &ledger);
         assert_eq!(g, [Gap { project: "blog".into(), aws_n: 2 * D, ledger_n: 0 }], "shop's 10% is within; tiny is under a dollar");

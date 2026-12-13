@@ -85,6 +85,11 @@ pub struct Decision {
     /// a `cleanUrls` site's 404 page). Vercel names a file it serves after its last segment
     /// (`content-disposition`), not after the file the path found.
     pub looked_up: Option<String>,
+    /// Whether a route whose source matched asked about one of the request's cookies, or a header
+    /// CloudFront doesn't keep stored copies apart by (`crate::EDGE_KEY_HEADERS`): another
+    /// visitor asking for the same URL may be routed elsewhere, so the answer is the routers' to
+    /// give each time, never a copy's.
+    pub varies: bool,
 }
 
 /// A program ready to run: patterns compiled, routes grouped by phase.
@@ -355,6 +360,16 @@ impl Cond {
         }
     }
 
+    /// Whether it asks about the visitor rather than the URL: a cookie, or a header that isn't
+    /// part of what CloudFront keeps stored copies apart by (`Decision::varies`).
+    fn by_visitor(&self) -> bool {
+        match self.kind {
+            ConditionKind::Cookie => !self.key.as_deref().is_some_and(|k| crate::EDGE_KEY_COOKIES.contains(&k)),
+            ConditionKind::Header => !self.key.as_deref().is_some_and(|k| crate::EDGE_KEY_HEADERS.contains(&k.to_ascii_lowercase().as_str())),
+            ConditionKind::Host | ConditionKind::Query => false,
+        }
+    }
+
     /// Whether it holds for `req`, as `has` reads it (a `missing` item holds when this is false).
     pub fn holds_for(&self, req: &Request<'_>) -> bool {
         self.holds(req, &mut Vec::new())
@@ -440,6 +455,8 @@ struct State {
     /// `request.query` transform changes the query as it stood then, not parameters a later
     /// route's destination adds (SvelteKit deletes a client's `__pathname`, then sets its own).
     marks: Vec<usize>,
+    /// `Decision::varies`, so far.
+    varies: bool,
 }
 
 impl State {
@@ -657,7 +674,7 @@ impl Engine {
                 Step::Mitigate { action: super::MitigateAction::Challenge, paused, .. } => step = self.resume(req, files, paused, Resume::Next),
                 Step::Mitigate { action: super::MitigateAction::Deny, route, paused } => {
                     let state = paused.state;
-                    return Decision { outcome: Outcome::Error, status: Some(403), headers: state.headers, transforms: state.transforms, route: Some(route), function: None, captures: None, looked_up: None };
+                    return Decision { outcome: Outcome::Error, status: Some(403), headers: state.headers, transforms: state.transforms, route: Some(route), function: None, captures: None, looked_up: None, varies: state.varies };
                 }
             }
         }
@@ -668,7 +685,7 @@ impl Engine {
         if let Some(decision) = guard(req) {
             return Step::Decided(decision);
         }
-        let state = State { path: req.path.to_owned(), query: Vec::new(), headers: Vec::new(), status: None, transforms: Vec::new(), captures: None, marks: Vec::new() };
+        let state = State { path: req.path.to_owned(), query: Vec::new(), headers: Vec::new(), status: None, transforms: Vec::new(), captures: None, marks: Vec::new(), varies: false };
         if acme_challenge(req.path) {
             return Step::Decided(self.serve_or_miss(req, files, state, None));
         }
@@ -712,7 +729,7 @@ impl Engine {
                 if let Some(status) = status.filter(|s| (300..400).contains(s)) {
                     return Step::Decided(self.redirect(req, state, status, url.clone(), Some(*index)));
                 }
-                return Step::Decided(Decision { outcome: Outcome::External { url: merge_query(url, req.query) }, status, headers: state.headers, transforms: state.transforms, route: Some(*index), function: None, captures: None, looked_up: None });
+                return Step::Decided(Decision { outcome: Outcome::External { url: merge_query(url, req.query) }, status, headers: state.headers, transforms: state.transforms, route: Some(*index), function: None, captures: None, looked_up: None, varies: state.varies });
             }
             let route = match &found {
                 Found::Route { index, .. } => Some(*index),
@@ -729,10 +746,10 @@ impl Engine {
                 return Step::Decided(self.hit(req, files, state, hit, status, route));
             }
             if let (Some(status), Found::Route { exited: true, .. }) = (status, &found) {
-                return Step::Decided(Decision { outcome: Outcome::Error, status: Some(status), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: None });
+                return Step::Decided(Decision { outcome: Outcome::Error, status: Some(status), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: None, varies: state.varies });
             }
             if let (Some(status), Found::Route { had_dest: false, .. }) = (status, &found) {
-                return Step::Decided(Decision { outcome: Outcome::Error, status: Some(status), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: None });
+                return Step::Decided(Decision { outcome: Outcome::Error, status: Some(status), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: None, varies: state.varies });
             }
             if !self.miss.is_empty() {
                 let mut missed = state.clone();
@@ -767,20 +784,20 @@ impl Engine {
             return self.hit(req, files, state, hit, status, route);
         }
         if self.fallback {
-            return Decision { outcome: Outcome::Function { query: function_query(req, &state) }, status: state.status, headers: state.headers, transforms: without_query(state.transforms), route, function: None, captures: state.captures, looked_up: None };
+            return Decision { outcome: Outcome::Function { query: function_query(req, &state) }, status: state.status, headers: state.headers, transforms: without_query(state.transforms), route, function: None, captures: state.captures, looked_up: None, varies: state.varies };
         }
         if !self.error.is_empty() {
             let mut errored = state.clone();
             if let Found::Route { index, url, had_dest, .. } = self.run(&self.error, req, &mut errored, Some(Phase::Error), files) {
                 let status = self.status_of(index).or(errored.status);
                 if let Some(url) = url {
-                    return Decision { outcome: Outcome::External { url: merge_query(&url, req.query) }, status, headers: errored.headers, transforms: errored.transforms, route: Some(index), function: None, captures: None, looked_up: None };
+                    return Decision { outcome: Outcome::External { url: merge_query(&url, req.query) }, status, headers: errored.headers, transforms: errored.transforms, route: Some(index), function: None, captures: None, looked_up: None, varies: errored.varies };
                 }
                 if had_dest && let Some(hit) = self.find(&errored.path, files) {
                     return self.hit(req, files, errored, hit, status, Some(index));
                 }
                 if !had_dest && let Some(status) = status {
-                    return Decision { outcome: Outcome::Error, status: Some(status), headers: errored.headers, transforms: errored.transforms, route: Some(index), function: None, captures: None, looked_up: None };
+                    return Decision { outcome: Outcome::Error, status: Some(status), headers: errored.headers, transforms: errored.transforms, route: Some(index), function: None, captures: None, looked_up: None, varies: errored.varies };
                 }
             }
         }
@@ -788,9 +805,9 @@ impl Engine {
             state.status = Some(404);
             // `cleanUrls` builds rename the page `404`, the name Vercel serves it by.
             let looked_up = if self.clean_urls { "/404" } else { "/404.html" };
-            return Decision { outcome: Outcome::Static { file: "/404.html".into() }, status: Some(404), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: Some(looked_up.into()) };
+            return Decision { outcome: Outcome::Static { file: "/404.html".into() }, status: Some(404), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: Some(looked_up.into()), varies: state.varies };
         }
-        Decision { outcome: Outcome::NotFound, status: Some(404), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: None }
+        Decision { outcome: Outcome::NotFound, status: Some(404), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: None, varies: state.varies }
     }
 
     /// A path the filesystem has: run the `hit` phase's routes for their headers, then serve it.
@@ -805,12 +822,12 @@ impl Engine {
             Hit::Function(path) => (Outcome::Function { query: function_query(req, &state) }, Some(path)),
         };
         let (captures, transforms) = if function.is_some() { (state.captures, without_query(state.transforms)) } else { (None, state.transforms) };
-        Decision { outcome, status, headers: state.headers, transforms, route, function, captures, looked_up }
+        Decision { outcome, status, headers: state.headers, transforms, route, function, captures, looked_up, varies: state.varies }
     }
 
     fn redirect(&self, req: &Request<'_>, mut state: State, status: u16, location: String, route: Option<usize>) -> Decision {
         state.headers.retain(|(k, _)| k != "location");
-        Decision { outcome: Outcome::Redirect { location: merge_query(&location, req.query) }, status: Some(status), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: None }
+        Decision { outcome: Outcome::Redirect { location: merge_query(&location, req.query) }, status: Some(status), headers: state.headers, transforms: state.transforms, route, function: None, captures: None, looked_up: None, varies: state.varies }
     }
 
     /// What to call the route at `index` in the access log: where it came from in `vercel.json`
@@ -857,6 +874,11 @@ impl Engine {
             let Some((groups, names)) = route.re.captures(&state.path).or_else(|| state.path.get(1..).and_then(|p| route.re.captures(p))) else {
                 continue;
             };
+            // Asked whether or not it holds: the visitor it doesn't hold for is routed apart
+            // from the one it does.
+            if route.has.iter().chain(&route.missing).any(Cond::by_visitor) {
+                state.varies = true;
+            }
             let mut params: Vec<(String, String)> = Vec::new();
             if !route.has.iter().all(|c| c.holds(req, &mut params)) {
                 continue;
@@ -1229,7 +1251,7 @@ fn guard(req: &Request<'_>) -> Option<Decision> {
             }
         }
         let location = merge_query(&collapsed, req.query);
-        return Some(Decision { outcome: Outcome::Redirect { location }, status: Some(308), headers: Vec::new(), route: None, transforms: Vec::new(), function: None, captures: None, looked_up: None });
+        return Some(Decision { outcome: Outcome::Redirect { location }, status: Some(308), headers: Vec::new(), route: None, transforms: Vec::new(), function: None, captures: None, looked_up: None, varies: false });
     }
     if path.contains('%') {
         let mut depth: i32 = 0;
@@ -1239,14 +1261,14 @@ fn guard(req: &Request<'_>) -> Option<Decision> {
                 climbed = true;
                 depth -= 1;
                 if depth < 0 {
-                    return Some(Decision { outcome: Outcome::Error, status: Some(400), headers: Vec::new(), route: None, transforms: Vec::new(), function: None, captures: None, looked_up: None });
+                    return Some(Decision { outcome: Outcome::Error, status: Some(400), headers: Vec::new(), route: None, transforms: Vec::new(), function: None, captures: None, looked_up: None, varies: false });
                 }
             } else if !segment.is_empty() {
                 depth += 1;
             }
         }
         if climbed {
-            return Some(Decision { outcome: Outcome::Error, status: Some(403), headers: Vec::new(), route: None, transforms: Vec::new(), function: None, captures: None, looked_up: None });
+            return Some(Decision { outcome: Outcome::Error, status: Some(403), headers: Vec::new(), route: None, transforms: Vec::new(), function: None, captures: None, looked_up: None, varies: false });
         }
     }
     None

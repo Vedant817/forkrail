@@ -1169,7 +1169,7 @@ impl Seen {
 }
 
 /// `5xx`, `4xx`, `404`, or nothing (all), as an inclusive range.
-fn status_range(status: Option<&str>) -> Result<(u16, u16)> {
+pub fn status_range(status: Option<&str>) -> Result<(u16, u16)> {
     let Some(s) = status else { return Ok((0, 999)) };
     let s = s.to_ascii_lowercase();
     if let Some(class) = s.strip_suffix("xx")
@@ -1188,13 +1188,13 @@ fn array_param(values: &[&str]) -> String {
     format!("[{}]", quoted.join(","))
 }
 
-fn now_us() -> i64 {
+pub fn now_us() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64)
 }
 
 /// A time as microseconds since the epoch: an age (`30s`, `15m`, `2h`, `7d`) back from now, or a
 /// UTC date and time (`2026-11-08`, `2026-11-08 14:00`, `2026-11-08T14:00:30Z`).
-fn parse_time(text: &str, now: i64) -> Result<i64> {
+pub fn parse_time(text: &str, now: i64) -> Result<i64> {
     let text = text.trim();
     if let Some((number, unit)) = text.char_indices().find(|(_, c)| !c.is_ascii_digit()).map(|(i, _)| text.split_at(i))
         && !number.is_empty()
@@ -1248,7 +1248,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 /// `2026-11-08 20:14:50.249`, UTC.
-fn format_us(us: i64) -> String {
+pub fn format_us(us: i64) -> String {
     let secs = us.div_euclid(1_000_000);
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     let s = secs.rem_euclid(86_400);

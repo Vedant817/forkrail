@@ -74,10 +74,15 @@ impl BuildLog for Terminal {
 
 /// One line as the terminal shows it.
 pub fn print_line(stream: Stream, text: &str) {
+    eprintln!("{}", as_printed(stream, text));
+}
+
+/// One line as `print_line` writes it: forkrail's own and the steps after `==>`.
+pub fn as_printed(stream: Stream, text: &str) -> String {
     match stream {
-        Stream::Forkrail => eprintln!("==> {text}"),
-        Stream::Step => eprintln!("==> {}", text.to_lowercase()),
-        Stream::Stdout | Stream::Stderr => eprintln!("{text}"),
+        Stream::Forkrail => format!("==> {text}"),
+        Stream::Step => format!("==> {}", text.to_lowercase()),
+        Stream::Stdout | Stream::Stderr => text.to_owned(),
     }
 }
 
@@ -90,6 +95,31 @@ pub fn printable(text: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(text);
     }
     std::borrow::Cow::Owned(text.chars().map(|c| if c.is_control() && c != '\t' { format!("\\x{:02x}", c as u32) } else { c.to_string() }).collect())
+}
+
+/// A build's line from elsewhere as the terminal shows it in plain text: its colors and other
+/// terminal sequences (`ESC [`, then parameters, then a letter: what a framework's colored output
+/// is made of) taken out, and any other control character shown as `printable` shows it.
+pub fn plain(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\x1b') {
+        return printable(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            // Parameters and intermediates up to the final byte, which ends it.
+            for n in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&n) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(printable(&out).into_owned())
 }
 
 /// Hides env var values in text that leaves this machine: each value of 8 characters or more
@@ -295,6 +325,11 @@ mod tests {
         assert_eq!(printable("plain\ttext"), "plain\ttext");
         assert_eq!(printable("\x1b]52;c;ZWNobyBoaQ==\x07ok\x1b[2K"), "\\x1b]52;c;ZWNobyBoaQ==\\x07ok\\x1b[2K");
         assert_eq!(printable("a\u{9b}31mb"), "a\\x9b31mb");
+        // Colors are taken out, not shown as escapes; anything else stays shown.
+        assert_eq!(plain("\x1b[31m\x1b[1m>\x1b[0m \x1b[90m2 |\x1b[0m import"), "> 2 | import");
+        assert_eq!(plain("\x1b[2K\x1b[1Gdone"), "done");
+        assert_eq!(plain("\x1b]52;c;ZWNobyBoaQ==\x07ok \x1b[32mgreen"), "\\x1b]52;c;ZWNobyBoaQ==\\x07ok green");
+        assert_eq!(plain("plain\ttext"), "plain\ttext");
     }
 
     #[test]

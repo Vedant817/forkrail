@@ -190,8 +190,7 @@ pub async fn add(
     if redirect.is_some() && branch.is_some() {
         bail!("a domain either redirects or follows a branch, not both");
     }
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             if let Some(d) = routes.domains.get(&domain) {
                 if d.project != project {
@@ -228,8 +227,7 @@ pub async fn add(
 pub async fn remove(ctx: &Ctx, domain: &str) -> Result<View> {
     let domain = normalize_host(domain);
     let before = view(ctx, &domain).await?;
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             if !routes.domains.contains_key(&domain) {
                 bail!("{domain} isn't a custom domain");
@@ -262,8 +260,7 @@ pub async fn update(ctx: &Ctx, domain: &str, redirect: Option<Option<DomainRedir
         Some(b) => Some(branch_of(&p, b)?),
         None => None,
     };
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             let Some(mut entry) = routes.domains.get(&domain).cloned() else { bail!("{domain} isn't a custom domain") };
             if entry.project != project {
@@ -304,8 +301,7 @@ pub async fn update(ctx: &Ctx, domain: &str, redirect: Option<Option<DomainRedir
 
 pub async fn check(ctx: &Ctx, domain: &str) -> Result<View> {
     let domain = normalize_host(domain);
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             let Some(entry) = routes.domains.get_mut(&domain) else { bail!("{domain} isn't a custom domain") };
             entry.checked_at = Some(state::now_rfc3339());

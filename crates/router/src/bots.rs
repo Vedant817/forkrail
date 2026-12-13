@@ -79,18 +79,17 @@ impl Bots {
                 tokio::time::sleep(EVERY - age).await;
             }
         }
-        let connector = match hyper_rustls::HttpsConnectorBuilder::new().with_provider_and_platform_verifier(rustls::crypto::ring::default_provider()) {
-            Ok(b) => b.https_only().enable_http1().build(),
+        let client = match https_client() {
+            Ok(client) => client,
             Err(e) => {
                 warn!(error = %e, "no HTTPS client for the crawler lists; attack mode challenges crawlers too");
                 return;
             }
         };
-        let client: Client<_, Empty<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
         loop {
             let mut failed = Vec::new();
             for (name, url) in SOURCES {
-                match fetch(&client, url).await.and_then(|body| ranges(&body)) {
+                match fetch(&client, url, MAX_BYTES).await.and_then(|body| ranges(&body)) {
                     Ok(found) if !found.is_empty() => {
                         lists.insert((*name).to_owned(), found);
                     }
@@ -110,14 +109,20 @@ impl Bots {
     }
 }
 
-type Https = Client<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, Empty<Bytes>>;
+pub(crate) type Https = Client<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, Empty<Bytes>>;
 
-/// GET `url`, following up to three redirects.
-async fn fetch(client: &Https, url: &str) -> Result<Bytes, String> {
+/// A client for published lists: HTTPS only, the platform's roots.
+pub(crate) fn https_client() -> Result<Https, String> {
+    let connector = hyper_rustls::HttpsConnectorBuilder::new().with_provider_and_platform_verifier(rustls::crypto::ring::default_provider()).map_err(|e| e.to_string())?;
+    Ok(Client::builder(TokioExecutor::new()).build(connector.https_only().enable_http1().build()))
+}
+
+/// GET `url`, following up to three redirects; a body past `max_bytes` is an error.
+pub(crate) async fn fetch(client: &Https, url: &str, max_bytes: usize) -> Result<Bytes, String> {
     let mut url = url.to_owned();
     for _ in 0..4 {
         let request = hyper::Request::get(&url)
-            .header(hyper::header::USER_AGENT, "forkrail-router (verified crawler ranges)")
+            .header(hyper::header::USER_AGENT, "forkrail-router (published address ranges)")
             .header(hyper::header::ACCEPT, "application/json")
             .body(Empty::new())
             .map_err(|e| e.to_string())?;
@@ -130,7 +135,7 @@ async fn fetch(client: &Https, url: &str) -> Result<Bytes, String> {
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status()));
         }
-        let body = http_body_util::Limited::new(response.into_body(), MAX_BYTES).collect().await.map_err(|e| e.to_string())?;
+        let body = http_body_util::Limited::new(response.into_body(), max_bytes).collect().await.map_err(|e| e.to_string())?;
         return Ok(body.to_bytes());
     }
     Err("too many redirects".into())

@@ -302,7 +302,7 @@ async fn here(proxy: &Arc<Proxy>, pool: &Arc<Pool>, mut head: UpstreamHead, mut 
     log.app_logs = Some(pool.logs().clone());
     log.cache = Some(Status::Revalidated.as_str());
     let (tx, rx) = oneshot::channel();
-    let effects = Effects { cache: Some(Fill { label: Status::Revalidated, cacheable: true, keep: None, route: Box::default(), raw: true, next: true, file: false }), ..Effects::default() };
+    let effects = Effects { cache: Some(Fill { label: Status::Revalidated, cacheable: true, keep: None, route: Box::default(), raw: true, next: true, file: false, edge: false }), ..Effects::default() };
     let body = UpstreamBody::Buffered { bytes: Bytes::new(), _room: None };
     tokio::spawn(exchange(head, body, pool.clone(), Version::HTTP_11, proxy.clone(), log, effects, tx));
     let Ok(response) = rx.await else { return };

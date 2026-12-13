@@ -303,7 +303,7 @@ fn write_stub(dir: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
 }
 
 /// `NODE_OPTIONS` with `--require <file>` after what it already had.
-fn with_require(options: Option<&str>, file: &Path) -> String {
+pub(crate) fn with_require(options: Option<&str>, file: &Path) -> String {
     let path = file.to_string_lossy();
     let arg = if path.contains([' ', '"', '\\']) { format!("--require \"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"")) } else { format!("--require {path}") };
     match options.map(str::trim).filter(|o| !o.is_empty()) {

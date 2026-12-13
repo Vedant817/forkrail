@@ -192,6 +192,40 @@ fn redirects() {
     assert_eq!(outcome(&get("/search?q=shoes").route(&e, &site)), redirect("/find?q=shoes&term=shoes", 308));
 }
 
+/// `Decision::varies`: whether a route asked about the visitor, so CloudFront may not answer the
+/// next one from a copy of this one's answer.
+#[test]
+fn a_route_that_asks_about_the_visitor_says_so() {
+    let e = engine(json!({
+        "rewrites": [
+            {"source": "/beta/:p*", "destination": "/new/:p*", "has": [{"type": "cookie", "key": "beta"}]},
+            {"source": "/lang/:p*", "destination": "/fr/:p*", "has": [{"type": "header", "key": "Accept-Language", "value": "fr.*"}]},
+            {"source": "/old/:p*", "destination": "/older/:p*", "missing": [{"type": "header", "key": "x-new"}]},
+            {"source": "/rsc/:p*", "destination": "/flight/:p*", "has": [{"type": "header", "key": "RSC"}]},
+            {"source": "/pinned/:p*", "destination": "/pin/:p*", "has": [{"type": "cookie", "key": "__vdpl"}]},
+            {"source": "/geo/:p*", "destination": "/uk/:p*", "has": [{"type": "query", "key": "geo"}]},
+            {"source": "/sub/:p*", "destination": "/host/:p*", "has": [{"type": "host", "value": "shop\\.example\\.com"}]}
+        ]
+    }));
+    let files = fs(&["/index.html", "/beta/file.html", "/new/a.html", "/fr/a.html", "/older/a.html", "/flight/a.html", "/pin/a.html", "/uk/a.html", "/host/a.html", "/plain/a.html"]);
+    // Asked whether or not it holds: the visitor without the cookie is the other half of it.
+    for path in ["/beta/a.html", "/lang/a.html", "/old/a.html"] {
+        assert!(get(path).route(&e, &files).varies, "{path}");
+    }
+    assert!(get("/beta/a.html").header("cookie", "beta=1").route(&e, &files).varies);
+    assert!(get("/lang/a.html").header("accept-language", "fr-FR").route(&e, &files).varies);
+    // A route whose source the path doesn't match asked nothing; nor one the request never
+    // reached (a file at the path answers before a rewrite is looked at).
+    assert!(!get("/plain/a.html").route(&e, &files).varies);
+    assert!(!get("/").route(&e, &files).varies);
+    assert!(!get("/beta/file.html").header("cookie", "beta=1").route(&e, &files).varies);
+    // What CloudFront keeps copies apart by is the URL's, not the visitor's: the host, the query,
+    // and the headers and cookies in its key.
+    for path in ["/rsc/a.html", "/pinned/a.html", "/geo/a.html?geo=uk", "/sub/a.html"] {
+        assert!(!get(path).header("rsc", "1").header("cookie", "__vdpl=d1").route(&e, &files).varies, "{path}");
+    }
+}
+
 #[test]
 fn rewrites_check_the_filesystem_first() {
     let mut program = program(json!({"rewrites": [

@@ -148,6 +148,12 @@ pub fn redirects_key(id: &str) -> String {
 /// The best copy the client takes, by its `Accept-Encoding`: Brotli, then gzip, then the file as
 /// it is. A coding with `q=0` is refused; `*` stands for any coding not named.
 pub fn negotiate(file: &StaticFile, accept_encoding: Option<&str>) -> Encoding {
+    preferred(accept_encoding, file.br.is_some(), file.gz.is_some())
+}
+
+/// The best of the codings on offer (Brotli if `br`, gzip if `gz`) that `Accept-Encoding` takes,
+/// by `negotiate`'s rules; `Identity` when it takes neither.
+pub fn preferred(accept_encoding: Option<&str>, br: bool, gz: bool) -> Encoding {
     let Some(accept) = accept_encoding else { return Encoding::Identity };
     let mut accepted: BTreeMap<String, bool> = BTreeMap::new();
     for item in accept.split(',') {
@@ -163,9 +169,9 @@ pub fn negotiate(file: &StaticFile, accept_encoding: Option<&str>) -> Encoding {
         accepted.insert(coding, q > 0.0);
     }
     let takes = |coding: &str| accepted.get(coding).copied().or_else(|| accepted.get("*").copied()).unwrap_or(false);
-    if file.br.is_some() && takes("br") {
+    if br && takes("br") {
         Encoding::Brotli
-    } else if file.gz.is_some() && (takes("gzip") || takes("x-gzip")) {
+    } else if gz && (takes("gzip") || takes("x-gzip")) {
         Encoding::Gzip
     } else {
         Encoding::Identity

@@ -6,6 +6,8 @@
 #                                           the install's bucket, and apply the stack with it
 #                                           (stack.sh shows the changes and asks first), e.g.
 #                                           Regions=us-east-1,us-west-1 Accelerator=<id>
+#                                           Distribution=<CloudFront id> BillAccount=1 (an account
+#                                           that holds nothing but this install: guard.yaml)
 #   deploy/aws/guard.sh plan                build and upload, then show what applying would change
 #   deploy/aws/guard.sh upload              build and upload only; prints the zip's key
 #   deploy/aws/guard.sh check               run it once without acting ({"dry_run": true}): what

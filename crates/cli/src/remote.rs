@@ -36,10 +36,11 @@ use sha2::{Digest, Sha256};
 
 use crate::analytics::Analytics;
 use crate::build::Build;
-use crate::buildlog::{self, BuildLog, Mask, Stream, print_line};
+use crate::buildlog::{self, BuildLog, Mask, Stream};
 use crate::deploy::{self, Ctx, check_project, hosts_for, log};
 use crate::git;
 use crate::package::TempDir;
+use crate::progress::{self, Progress};
 use crate::publish::{self, Destination, Files};
 use crate::report::{self, Echo, Endpoint, Line, Report};
 use crate::source::{self, Archive};
@@ -181,24 +182,70 @@ pub struct Timings {
 /// Zip the project in `dir` for a remote build of `project` and upload it, unless the same source
 /// is there already.
 pub async fn upload(ctx: &Ctx, dir: &Path, project: &str) -> Result<Archive> {
-    let tmp = TempDir::new("upload")?;
-    let path = tmp.path().join("source.zip");
-    let archive = {
-        let (dir, path) = (dir.to_path_buf(), path.clone());
-        tokio::task::spawn_blocking(move || source::upload_archive(&dir, &path)).await.context("zipping the source")??
-    };
-    let zipped = std::fs::metadata(&path)?.len();
-    let key = upload_key(project, &archive.sha256);
+    let zipped = Zipped::new(dir).await?;
+    let started = Instant::now();
+    match put_source(ctx, &zipped, project).await? {
+        true => log(&format!("source: {} uploaded in {:.1} s", zipped.describe(), started.elapsed().as_secs_f64())),
+        false => log(&format!("source: {}, the same as uploaded before", zipped.describe())),
+    }
+    Ok(zipped.archive)
+}
+
+/// A project's source zipped for a remote build, in a folder of its own that goes with it.
+pub struct Zipped {
+    _tmp: TempDir,
+    pub path: PathBuf,
+    pub archive: Archive,
+    /// The zip's size.
+    pub bytes: u64,
+}
+
+impl Zipped {
+    /// Zip the project in `dir` as a git checkout would have its files.
+    pub async fn new(dir: &Path) -> Result<Zipped> {
+        let tmp = TempDir::new("upload")?;
+        let path = tmp.path().join("source.zip");
+        let archive = {
+            let (dir, path) = (dir.to_path_buf(), path.clone());
+            tokio::task::spawn_blocking(move || source::upload_archive(&dir, &path)).await.context("zipping the source")??
+        };
+        let bytes = std::fs::metadata(&path)?.len();
+        Ok(Zipped { _tmp: tmp, path, archive, bytes })
+    }
+
+    /// `812 files (14.2 MB)`.
+    pub fn describe(&self) -> String {
+        format!("{} files ({:.1} MB)", self.archive.files, self.bytes as f64 / 1e6)
+    }
+
+    /// What the terminal says once it was uploaded (`sent`), or found there already.
+    pub fn uploaded(&self, sent: bool) -> String {
+        match sent {
+            true => format!("Uploaded {}", self.describe()),
+            false => format!("Source unchanged: {}, uploaded before", self.describe()),
+        }
+    }
+}
+
+/// Upload a zipped source for `project`, unless the same source is there already: whether it was
+/// sent.
+async fn put_source(ctx: &Ctx, zipped: &Zipped, project: &str) -> Result<bool> {
+    let key = upload_key(project, &zipped.archive.sha256);
     if ctx.store.exists(&key).await? {
-        log(&format!("source: {} files ({:.1} MB), the same as uploaded before", archive.files, zipped as f64 / 1e6));
-        return Ok(archive);
+        return Ok(false);
     }
     let kms = ctx.env_key(&ctx.install.home_region).await?;
-    let started = Instant::now();
-    let body = ByteStream::from_path(&path).await.context("reading the zipped source")?;
+    let body = ByteStream::from_path(&zipped.path).await.context("reading the zipped source")?;
     ctx.store.put_sealed(&key, body, "application/zip", &kms).await?;
-    log(&format!("source: {} files ({:.1} MB) uploaded in {:.1} s", archive.files, zipped as f64 / 1e6, started.elapsed().as_secs_f64()));
-    Ok(archive)
+    Ok(true)
+}
+
+/// What a deploy says first: the project, where it goes and what it is.
+pub fn headline(project: &str, target: Target, what: &str) -> String {
+    match target {
+        Target::Production => format!("Deploying {project} to production · {what}"),
+        Target::Preview => format!("Deploying a preview of {project} · {what}"),
+    }
 }
 
 /// How long a signed upload address works.
@@ -247,11 +294,14 @@ pub struct RemoteDeploy {
     pub same_source: bool,
     pub skip_domain: bool,
     pub no_cache: bool,
+    /// Print every line of the build log as it's written, not only its steps (`--logs`).
+    pub logs: bool,
 }
 
-/// Upload the project in `dir`, build it in the builder and show its log until it ends.
+/// Upload the project in `dir`, build it in the builder and show how it goes until it ends.
 pub async fn deploy(ctx: &Ctx, args: RemoteDeploy) -> Result<()> {
-    let dir = args.dir.canonicalize().with_context(|| format!("{}", args.dir.display()))?;
+    let dir = deploy::project_dir(&args.dir)?;
+    let production = deploy::production_command(&args.dir, &dir, args.project.as_deref());
     // Read here too, so a vercel.json the builder would refuse fails before anything's uploaded.
     let spec = vercel::read(&dir)?;
     let project = match args.project {
@@ -260,14 +310,19 @@ pub async fn deploy(ctx: &Ctx, args: RemoteDeploy) -> Result<()> {
     };
     check_project(&project)?;
     let target = if args.prod { Target::Production } else { Target::Preview };
-    log(&format!("{project}: {}, {}, built in the install's builder", spec.describe(), target.as_str()));
-    let upload = upload(ctx, &dir, &project).await?;
+    let progress = Progress::new(args.logs);
+    progress.say(&headline(&project, target, &spec.describe()));
+    progress.begin("Uploading");
+    let zipped = Zipped::new(&dir).await?;
+    progress.relabel(&format!("Uploading {}", zipped.describe()));
+    let sent = put_source(ctx, &zipped, &project).await?;
+    progress.done(&zipped.uploaded(sent));
     let started = start(
         ctx,
         Start {
             project,
             target,
-            upload,
+            upload: zipped.archive,
             git: git::commit(&dir),
             deployer: git::deployer(&dir),
             publish: PublishOptions { memory: args.memory, concurrent: args.concurrent, skip_domain: args.skip_domain, same_source: args.same_source, redeploy_of: None },
@@ -278,45 +333,47 @@ pub async fn deploy(ctx: &Ctx, args: RemoteDeploy) -> Result<()> {
         },
     )
     .await?;
-    watch(ctx, &started).await
+    watch(ctx, &started, &progress, Some(&production)).await
 }
 
-/// Say where a remote build can be seen, show its log until it ends, and say how it ended: its
-/// URLs on stdout once ready, an error if it failed or was canceled.
-pub async fn watch(ctx: &Ctx, started: &Started) -> Result<()> {
+/// Say where a remote build can be seen, show its steps (or with `--logs` its whole log) until it
+/// ends, and say how it ended: its URLs once ready, an error if it failed or was canceled. A
+/// ready preview also says how it goes to production: `production` is the command that deploys
+/// its source there, for one deployed from this terminal.
+pub async fn watch(ctx: &Ctx, started: &Started, progress: &Progress, production: Option<&str>) -> Result<()> {
     let settings = ctx.store.settings().await?;
     let id = &started.id;
-    match &settings.dashboard {
-        Some(base) => log(&format!("deployment {id} is building: {}/projects/{}/deployments/{id}", base.trim_end_matches('/'), started.project)),
-        None => log(&format!("deployment {id} is building")),
-    }
-    let rec = follow(ctx, started).await?;
+    let page = settings.dashboard.as_ref().map(|base| format!("{}/projects/{}/deployments/{id}", base.trim_end_matches('/'), started.project));
+    progress.building(id, page.as_deref());
+    let rec = follow(ctx, started, progress).await?;
+    let ended = rec.ended_at.as_deref().and_then(state::parse_rfc3339_ms);
     match rec.status_now() {
         Status::Ready => {
-            let took = match (rec.building_at.as_deref().and_then(state::parse_rfc3339_ms), rec.ended_at.as_deref().and_then(state::parse_rfc3339_ms)) {
-                (Some(from), Some(to)) => format!(" in {:.1} s", to.saturating_sub(from) as f64 / 1000.0),
-                _ => String::new(),
-            };
-            log(&format!("deployment {id} is ready{took}"));
-            for host in &rec.hosts {
-                println!("{}", settings.url(host));
-            }
+            progress.ended(true, ended);
+            let urls: Vec<String> = rec.hosts.iter().map(|host| settings.url(host)).collect();
+            progress.ready(&started.project, Some(started.target), &urls);
+            progress::print_urls(&urls);
             if started.target == Target::Preview
                 && let Ok(project) = deploy::project_record(ctx, &started.project).await
             {
-                log(&deploy::preview_ready_note(&started.project, id, project.production.is_some()));
+                progress.say(&format!("   {}", deploy::preview_ready_note(&started.project, id, project.production.is_some(), production)));
             }
             Ok(())
         }
         Status::Error => {
+            progress.ended(false, ended);
+            progress.show_tail();
             let error = rec.error.as_ref();
             let step = error.and_then(|e| e.step.as_deref()).map(|s| format!(" ({})", s.to_lowercase())).unwrap_or_default();
-            bail!("deployment {id} failed{step}: {}", error.map_or("no reason recorded", |e| e.message.as_str()))
+            bail!("deployment {id} failed{step}: {}{}", error.map_or("no reason recorded", |e| e.message.as_str()), progress.whole_log(id, page.as_deref()))
         }
-        Status::Canceled => match rec.error.as_ref() {
-            Some(why) => bail!("deployment {id} was canceled: {}", why.message),
-            None => bail!("deployment {id} was canceled"),
-        },
+        Status::Canceled => {
+            progress.ended(false, ended);
+            match rec.error.as_ref() {
+                Some(why) => bail!("deployment {id} was canceled: {}", why.message),
+                None => bail!("deployment {id} was canceled"),
+            }
+        }
         // Ctrl-C: it goes on without us.
         Status::Building | Status::Queued => Ok(()),
     }
@@ -828,7 +885,7 @@ fn memory_advice(on_large: bool, note: Option<&str>) -> String {
 }
 
 /// What a build sent again on the large builder says first, its log going on after the first build's.
-const AGAIN: &str = "The build ran out of the builder's memory: building it again on the large builder, where this project's next builds start too";
+pub(crate) const AGAIN: &str = "The build ran out of the builder's memory: building it again on the large builder, where this project's next builds start too";
 
 /// A build that ran out of the builder's memory, sent once to the large builder: the same
 /// deployment, key, source and order, with fresh URLs, its log going on after the first build's
@@ -1086,18 +1143,25 @@ pub fn unzip(zip: &Path, out: &Path) -> Result<()> {
 #[derive(Deserialize)]
 struct Row {
     seq: u32,
+    /// Unix milliseconds.
+    #[serde(default)]
+    t: Option<u64>,
     stream: String,
     text: String,
 }
 
-/// Show a remote build's log here as it's written (from ClickHouse, as the dashboard reads it),
-/// until the deployment ends; how it ended. Ctrl-C stops showing it, not the build.
-pub async fn follow(ctx: &Ctx, started: &Started) -> Result<DeploymentRecord> {
+/// Follow a remote build's log as it's written (from ClickHouse, as the dashboard reads it) into
+/// `progress`, until the deployment ends; how it ended. Ctrl-C stops the following, not the build.
+pub async fn follow(ctx: &Ctx, started: &Started, progress: &Progress) -> Result<DeploymentRecord> {
     let id = &started.id;
+    let unread = |e: &anyhow::Error| {
+        progress.note(&format!("note: the log can't be shown here as it's written ({e:#}); the dashboard shows it"));
+        progress.relabel("Building");
+    };
     let analytics = match Analytics::connect(ctx).await {
         Ok(a) => Some(a),
         Err(e) => {
-            eprintln!("note: the log can't be shown here as it's written ({e:#}); the dashboard shows it");
+            unread(&e);
             None
         }
     };
@@ -1107,8 +1171,8 @@ pub async fn follow(ctx: &Ctx, started: &Started) -> Result<DeploymentRecord> {
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         if live && let Some(a) = &analytics {
-            let sql = "SELECT seq, stream, text FROM build_logs WHERE deployment = {id:String} AND seq > {after:UInt32} \
-                       ORDER BY seq LIMIT 1 BY seq LIMIT 5000";
+            let sql = "SELECT seq, toUnixTimestamp64Milli(time) AS t, stream, text FROM build_logs \
+                       WHERE deployment = {id:String} AND seq > {after:UInt32} ORDER BY seq LIMIT 1 BY seq LIMIT 5000";
             match a.query::<Row>(sql, &[("id", id.clone()), ("after", after.to_string())]).await {
                 Ok(rows) => {
                     // In order only: a line missing here comes from the kept copy at the end.
@@ -1116,12 +1180,12 @@ pub async fn follow(ctx: &Ctx, started: &Started) -> Result<DeploymentRecord> {
                         if row.seq != after + 1 {
                             break;
                         }
-                        print_line(Stream::parse(&row.stream), &row.text);
+                        progress.line(Stream::parse(&row.stream), &row.text, row.t);
                         after = row.seq;
                     }
                 }
                 Err(e) => {
-                    eprintln!("note: the log can't be shown here as it's written ({e:#}); the dashboard shows it");
+                    unread(&e);
                     live = false;
                 }
             }
@@ -1139,7 +1203,7 @@ pub async fn follow(ctx: &Ctx, started: &Started) -> Result<DeploymentRecord> {
                     && let Ok(lines) = report::gunzip_lines(&bytes)
                 {
                     for line in lines.iter().filter(|l| l.seq > after) {
-                        print_line(Stream::parse(&line.stream), &crate::buildlog::printable(&line.text));
+                        progress.line(Stream::parse(&line.stream), &line.text, Some(line.t));
                     }
                 }
                 return Ok(rec);
@@ -1148,7 +1212,7 @@ pub async fn follow(ctx: &Ctx, started: &Started) -> Result<DeploymentRecord> {
         tokio::select! {
             _ = tokio::time::sleep(FOLLOW_EVERY) => {}
             _ = &mut ctrl_c => {
-                eprintln!("\nstopped showing the log; deployment {id} goes on building (`forkrail cancel {id}` stops it)");
+                progress.left(id);
                 return deploy::record(ctx, id).await;
             }
         }

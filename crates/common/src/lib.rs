@@ -246,6 +246,43 @@ pub const TUNNEL_MAX_HEADER_LIST: u32 = 1 << 20;
 /// app's dispatcher picks the function by. The router takes any a client sends off first.
 pub const FUNCTION_HEADER: &str = "x-forkrail-function";
 
+/// On every answer a router sends out through CloudFront: tags that CloudFront keeps with a copy
+/// it stores (its distribution is told this header's name, `deploy/aws/cloudfront.sh tags`), so
+/// every stored copy of a project's, or of one deployment's, is dropped with one call, however
+/// many there are and whatever their URLs: [`project_tag`] and [`deployment_tag`], with a comma
+/// between. A pause, a resume and a deploy purge by them (`crates/cli/src/edge.rs`), so nothing
+/// at the edge has to know which projects are paused.
+pub const EDGE_TAG_HEADER: &str = "x-forkrail-edge-tag";
+
+/// The tag on every stored copy of a project's answers. A project's name is lowercase letters,
+/// digits and dashes, all of which a tag may hold (CloudFront: visible ASCII, no comma, at most
+/// 256 characters).
+pub fn project_tag(project: &str) -> String {
+    format!("p:{project}")
+}
+
+/// The tag on every stored copy of one deployment's answers.
+pub fn deployment_tag(id: &str) -> String {
+    format!("d:{id}")
+}
+
+/// The request headers CloudFront keeps a stored copy apart by, besides the viewer's host, the
+/// path and the whole query string (its cache policy, `deploy/aws/cloudfront.sh cache`; with the
+/// host that makes ten, the most a policy takes). An answer that differs by one of these is
+/// stored once for each value; one that differs by anything else a request carries isn't stored
+/// at CloudFront at all (the router's `edge_cache.rs`). `accept` and `origin`: what an answer
+/// most often varies by. `authorization`: CloudFront only passes it on when it's part of the
+/// key, and the routers never let an answer to a request with one be stored. Next.js's four and
+/// `next-url`: what its routes' `has` items and its answers' `Vary` name. `x-deployment-id`:
+/// skew protection's (a request naming a deployment is never answered from another's copy).
+pub const EDGE_KEY_HEADERS: [&str; 9] =
+    ["accept", "authorization", "origin", "rsc", "next-router-state-tree", "next-router-prefetch", "next-router-segment-prefetch", "next-url", "x-deployment-id"];
+
+/// The cookies CloudFront keeps a stored copy apart by: skew protection's, and Next.js's Draft
+/// Mode and Preview Mode. A visitor with one of them is never answered from a copy made for
+/// visitors without (and the routers never let an answer to such a request be stored).
+pub const EDGE_KEY_COOKIES: [&str; 3] = ["__vdpl", "__prerender_bypass", "__next_preview_data"];
+
 /// An AWS region as Vercel names its compute regions (`VERCEL_REGION`, the first part of
 /// `x-vercel-id`), or None where Vercel has none.
 pub fn vercel_region(aws: &str) -> Option<&'static str> {

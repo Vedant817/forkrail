@@ -10,8 +10,20 @@ AWSTemplateFormatVersion: "2010-09-09"
 # control and the other functions of its own: crates/guard/src/own.rs), into
 # state/spend/own.json, which the routers and the dashboard add to the team's spend.
 #
+# Two more checks, both off unless asked for (crates/guard/src/account.rs):
+# - Distribution: an install with CloudFront in front of its routers. With each hourly read it
+#   holds what CloudWatch shows the distribution served against what the routers counted of it,
+#   and adds the rest to forkrail's own costs.
+# - BillAccount=1: an AWS account that holds nothing but this install. Once a day it reads the
+#   whole account's bill for the month, by service and usage type, holds each kind of cost
+#   against what was counted of it, and adds what nothing counted (the machines, their disks and
+#   addresses, a log stream, monitoring, tax, anything new) to forkrail's own costs, so the
+#   budgets see the whole bill. It writes what it found to state/spend/bill.json. Don't set it
+#   in an account that runs other things: their cost would be counted as forkrail's.
+#
 # Its cost: the Lambda itself, cents a month; once a day, yesterday's bill from Cost Explorer ($0.01
-# a look, about $0.30 a month; it needs the `project` cost allocation tag active); and CloudWatch's
+# a look, about $0.30 a month; it needs the `project` cost allocation tag active; BillAccount adds
+# one more look a day, and one for last month's at each month's start); and CloudWatch's
 # GetMetricStatistics, which is in CloudWatch's free million requests a month: two a run (the
 # account's Duration in each region), and once an hour, or when a budget comes near, one per
 # forkrail function in each region and about 20 for forkrail's own costs. For 50 projects in two
@@ -42,6 +54,16 @@ Parameters:
     Default: ""
     AllowedPattern: "([0-9a-f-]{36})?"
     Description: The install's Global Accelerator's id (the end of its ARN), whose egress counts toward the install's budget. Empty, egress isn't read.
+  Distribution:
+    Type: String
+    Default: ""
+    AllowedPattern: "(E[A-Z0-9]{5,20})?"
+    Description: The id of the CloudFront distribution in front of the install's routers. What it served over what the routers counted is added to forkrail's own costs. Empty, it isn't read.
+  BillAccount:
+    Type: String
+    Default: "0"
+    AllowedValues: ["0", "1"]
+    Description: 1 when this AWS account holds nothing but this install. The whole account's bill is then read once a day, and what nothing counted is added to forkrail's own costs.
   EveryMinutes:
     Type: Number
     Default: 5
@@ -104,6 +126,7 @@ Resources:
                 Resource:
                   - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/guard.json
                   - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/spend/own.json
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/spend/bill.json
               # forkrail's own costs: what the tables keep, the builder's images, the size of
               # forkrail's own functions (their time and the buckets' sizes come from CloudWatch).
               - Sid: OwnCosts
@@ -131,7 +154,8 @@ Resources:
                 Effect: Allow
                 Action: cloudwatch:GetMetricStatistics
                 Resource: "*"
-              # Yesterday's bill, once a day (Cost Explorer can't be limited to a resource either).
+              # Yesterday's bill, once a day, and with BillAccount the month's (Cost Explorer can't
+              # be limited to a resource either).
               - Sid: Bill
                 Effect: Allow
                 Action: ce:GetCostAndUsage
@@ -179,6 +203,8 @@ Resources:
           FORKRAIL_HOME_REGION: !Ref AWS::Region
           FORKRAIL_REGIONS: !Ref Regions
           FORKRAIL_ACCELERATOR: !Ref Accelerator
+          FORKRAIL_DISTRIBUTION: !Ref Distribution
+          FORKRAIL_BILL_ACCOUNT: !Ref BillAccount
           FORKRAIL_SPEND_QUEUE: !Sub https://sqs.${AWS::Region}.amazonaws.com/${AWS::AccountId}/forkrail-spend
           FORKRAIL_EVENTS_QUEUE: !Sub https://sqs.${AWS::Region}.amazonaws.com/${AWS::AccountId}/forkrail-events
       LoggingConfig:

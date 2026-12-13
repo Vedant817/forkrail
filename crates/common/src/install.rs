@@ -28,6 +28,10 @@ pub const CLOUDFLARE_TOKEN_PARAM: &str = "/forkrail/cloudflare-api-token";
 /// The routers' shared key for the firewall's challenge passes: 32 random bytes as hex
 /// (SecureString), made by `test-env.sh push` if missing.
 pub const CHALLENGE_KEY_PARAM: &str = "/forkrail/router/challenge-key";
+/// The secret a CloudFront distribution in front of the routers sends them (the router's
+/// `front.rs`): made by `deploy/aws/cloudfront.sh`, read only where `FORKRAIL_CLOUDFRONT_SECRET_PARAM`
+/// names it.
+pub const CLOUDFRONT_SECRET_PARAM: &str = "/forkrail/router/cloudfront-secret";
 /// The routers' shared key for their link, over which pages go between them (the router's
 /// `cache/peers.rs`): 32 random bytes as hex (SecureString), made by `test-env.sh push` if missing.
 pub const PEER_KEY_PARAM: &str = "/forkrail/router/peer-key";

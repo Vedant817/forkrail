@@ -251,6 +251,17 @@ impl Ledger {
         }
     }
 
+    /// A request that came through the install's CloudFront distribution (`front.rs`), `owner`'s:
+    /// its request and its function's run, and `bytes_in` from the edge and `bytes_out` to the
+    /// viewer, at CloudFront's prices for the viewer's `zone`. What crosses between CloudFront and
+    /// this router costs nothing on AWS's side, so the edge's connection isn't metered.
+    pub fn edge_request(&self, owner: &Owner, zone: Option<Zone>, bytes_in: u64, bytes_out: u64) {
+        self.add(owner, Meter::EdgeRequests, zone, 1);
+        self.add(owner, Meter::EdgeFunctions, None, 1);
+        self.add(owner, Meter::EdgeBytes, zone, bytes_out);
+        self.add(owner, Meter::EdgeOriginBytes, zone, bytes_in);
+    }
+
     /// Bytes a client connection carried in a period: `out_wire` to the visitor, `in_wire` from
     /// them, for `owner`. Global Accelerator's premium goes on whichever direction carried more
     /// in the hour, so egress pays it always and ingress pays only what it adds beyond.
@@ -619,5 +630,22 @@ mod tests {
         let t = by_meter(&ledger.flush(), "a", Meter::IngressBytes);
         assert_eq!(t.quantity, 10_000);
         assert_eq!(t.cost, prices::cost(Meter::IngressBytes, "us-east-1", Some(Zone::EU), 4_000));
+    }
+
+    #[test]
+    fn a_request_through_cloudfront_is_priced_as_cloudfront_bills_it() {
+        let ledger = Ledger::new("us-east-1".into());
+        let a = owner("a");
+        ledger.edge_request(&a, Some(Zone::IN), 2_000, 30_000);
+        ledger.edge_request(&a, Some(Zone::IN), 0, 1_000);
+        let rows = ledger.flush();
+        assert_eq!(by_meter(&rows, "a", Meter::EdgeRequests).quantity, 2);
+        assert_eq!(by_meter(&rows, "a", Meter::EdgeFunctions).quantity, 2);
+        assert_eq!(by_meter(&rows, "a", Meter::EdgeBytes).quantity, 31_000);
+        assert_eq!(by_meter(&rows, "a", Meter::EdgeOriginBytes).quantity, 2_000);
+        assert_eq!(by_meter(&rows, "a", Meter::EdgeRequests).cost, 2 * prices::cost(Meter::EdgeRequests, "us-east-1", Some(Zone::IN), 1));
+        // Nothing as the routers' own traffic to visitors.
+        assert_eq!(by_meter(&rows, "a", Meter::EgressBytes).quantity, 0);
+        assert_eq!(by_meter(&rows, "a", Meter::IngressBytes).quantity, 0);
     }
 }

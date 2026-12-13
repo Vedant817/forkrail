@@ -102,7 +102,8 @@ Resources:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/clickhouse/ingest
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/challenge-key
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/peer-key
-              # Its four secrets, decrypted through SSM with the install key, and no other parameter of
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/cloudfront-secret
+              # Its five secrets (the CloudFront one only where an install has one), decrypted through SSM with the install key, and no other parameter of
               # the account: AmazonSSMManagedInstanceCore (for Run Command) allows ssm:GetParameter on all.
               - Sid: OwnSecrets
                 Effect: Allow
@@ -117,6 +118,7 @@ Resources:
                       - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/clickhouse/ingest
                       - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/challenge-key
                       - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/peer-key
+                      - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/cloudfront-secret
               - Sid: NoOtherParameters
                 Effect: Deny
                 Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath, ssm:GetParameterHistory]
@@ -125,9 +127,15 @@ Resources:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/clickhouse/ingest
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/challenge-key
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/peer-key
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/cloudfront-secret
               - Effect: Allow
                 Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
                 Resource: !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:forkrail-schedules
+              # CloudFront's real-time log stream, only where an install has one (deploy/aws/edge-stream.sh):
+              # read by one router (crates/router/src/edge_stream.rs). Never written from here.
+              - Effect: Allow
+                Action: [kinesis:ListShards, kinesis:GetShardIterator, kinesis:GetRecords, kinesis:DescribeStreamSummary]
+                Resource: !Sub arn:${AWS::Partition}:kinesis:*:${AWS::AccountId}:stream/forkrail-edge
 
   RouterProfile:
     Type: AWS::IAM::InstanceProfile

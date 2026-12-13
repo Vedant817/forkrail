@@ -414,6 +414,9 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         env.insert("PATH".to_owned(), joined.to_string_lossy().into_owned());
         log.info(&format!("building with Node {} ({})", version.version, Path::new(&bin).display()));
     }
+    // Where few files may be open at once (Lambda's 1,024), the project's commands read so many
+    // at a time at most, or a big Vite build fails on a package that's there (openfiles.rs).
+    let _reads = crate::openfiles::limit_reads(&mut env)?;
     // A backend preset may build first: a Node one installs and compiles, a Go or Rust one makes
     // its program. What they make goes into the package beside the project's files.
     let made = package::TempDir::new("made")?;

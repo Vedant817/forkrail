@@ -24,13 +24,11 @@ use std::time::Duration;
 
 use forkrail_common::purge::{self, ALL, Purge, PurgeOp};
 use hyper::HeaderMap;
-use hyper::header::HeaderName;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::now_ms;
 
-const CACHE_TAG: HeaderName = HeaderName::from_static(purge::CACHE_TAG_HEADER);
 /// A mark this old is folded into its project's `*` (an unused page is deleted after 31 days).
 pub const KEEP_MS: u64 = 32 * 86_400_000;
 /// Marks per project and environment; past it, the oldest are folded into `*` the same way.
@@ -174,10 +172,9 @@ impl TagMarks {
     }
 
     /// What the marks of `project` in `environment` say of an entry made at `stored_ms` with these
-    /// headers (its `Vercel-Cache-Tag`).
+    /// headers (its cache tags, under any of their names: `cache::CACHE_TAGS`).
     pub fn judge(&self, project: &str, environment: &str, headers: &HeaderMap, stored_ms: u64, now: u64) -> Option<Verdict> {
-        let tags = headers.get_all(CACHE_TAG).iter().filter_map(|v| std::str::from_utf8(v.as_bytes()).ok()).flat_map(purge::split_tags);
-        self.judge_tags(project, environment, tags.take(purge::MAX_TAGS_PER_ANSWER), stored_ms, now)
+        self.judge_tags(project, environment, super::tags_in(headers).take(purge::MAX_TAGS_PER_ANSWER), stored_ms, now)
     }
 
     /// As `judge`, of an entry with these tags (Next.js's entries are also judged by the tags of
@@ -348,7 +345,7 @@ mod tests {
 
     fn tagged(value: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
-        h.insert(CACHE_TAG, HeaderValue::from_str(value).unwrap());
+        h.insert(crate::cache::CACHE_TAG, HeaderValue::from_str(value).unwrap());
         h
     }
 

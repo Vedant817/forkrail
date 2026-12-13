@@ -40,10 +40,23 @@ pub enum Meter {
     S3Put,
     /// KMS decrypts (each new environment opens its sealed env vars once).
     KmsDecrypts,
+    /// HTTPS requests through the install's CloudFront distribution, by the viewer's zone (the
+    /// router's `front.rs`). Bytes between CloudFront and the routers cost nothing on AWS's side,
+    /// so such a request's connection isn't priced as `EgressBytes`/`IngressBytes`.
+    EdgeRequests,
+    /// To viewers through CloudFront, in bytes (the body as sent and an allowance for headers).
+    EdgeBytes,
+    /// From CloudFront to the routers (requests' headers and bodies), in bytes.
+    EdgeOriginBytes,
+    /// The distribution's viewer-request function, one run a request.
+    EdgeFunctions,
+    /// CloudFront's real-time log lines as the router reads them off the install's Kinesis stream
+    /// (`edge_stream.rs`): CloudFront's charge for writing a line and Kinesis's for taking it.
+    EdgeLogLines,
 }
 
 impl Meter {
-    pub const ALL: [Meter; 11] = [
+    pub const ALL: [Meter; 16] = [
         Meter::FnMbMs,
         Meter::FnX86MbMs,
         Meter::FnRequests,
@@ -55,6 +68,11 @@ impl Meter {
         Meter::S3Get,
         Meter::S3Put,
         Meter::KmsDecrypts,
+        Meter::EdgeRequests,
+        Meter::EdgeBytes,
+        Meter::EdgeOriginBytes,
+        Meter::EdgeFunctions,
+        Meter::EdgeLogLines,
     ];
 
     /// Its name in the ledger's rows.
@@ -71,6 +89,11 @@ impl Meter {
             Meter::S3Get => "s3_get",
             Meter::S3Put => "s3_put",
             Meter::KmsDecrypts => "kms_decrypts",
+            Meter::EdgeRequests => "edge_requests",
+            Meter::EdgeBytes => "edge_bytes",
+            Meter::EdgeOriginBytes => "edge_origin_bytes",
+            Meter::EdgeFunctions => "edge_functions",
+            Meter::EdgeLogLines => "edge_log_lines",
         }
     }
 }
@@ -228,6 +251,37 @@ pub fn accelerator_gb(from: Zone, to: Zone) -> f64 {
     row[Zone::ALL.iter().position(|z| *z == to).expect("every zone is in ALL")]
 }
 
+/// CloudFront pay-as-you-go by the viewer's zone, as AWS's price list of 2026-10-19 has it (the
+/// first 10 TB tier): an HTTPS request, a GB out to viewers, a GB from the edge to the origin.
+/// Japan's $0.114 a GB is in `AP` at Asia's $0.120, and Israel in `ME` at $0.110 (Europe's is
+/// $0.085): never less than AWS charges.
+pub fn cloudfront(zone: Zone) -> (f64, f64, f64) {
+    use Zone::*;
+    match zone {
+        NA => (1.0e-6, 0.085, 0.02),
+        EU => (1.2e-6, 0.085, 0.02),
+        AP | KR => (1.2e-6, 0.120, 0.06),
+        IN => (1.2e-6, 0.109, 0.16),
+        ME | ZA => (1.2e-6, 0.110, 0.06),
+        SA => (2.2e-6, 0.110, 0.125),
+        AU => (1.25e-6, 0.114, 0.08),
+    }
+}
+
+/// A CloudFront Function's run ($0.10 a million).
+pub const CLOUDFRONT_FUNCTION: f64 = 0.1 / 1e6;
+/// A real-time log line CloudFront writes ($0.01 a million).
+pub const CLOUDFRONT_LOG_LINE: f64 = 0.01 / 1e6;
+/// Kinesis Data Streams, provisioned, as us-east-1 prices it: taking a record of up to 25 KB (a
+/// log line is a few hundred bytes), and a shard's hour. Reading costs nothing.
+pub const KINESIS_PUT_UNIT: f64 = 0.014 / 1e6;
+pub const KINESIS_SHARD_HOUR: f64 = 0.015;
+
+/// CloudFront's price for a viewer whose zone isn't known: each part at its dearest.
+fn cloudfront_dearest() -> (f64, f64, f64) {
+    Zone::ALL.into_iter().map(cloudfront).fold((0.0, 0.0, 0.0), |a, p| (a.0.max(p.0), a.1.max(p.1), a.2.max(p.2)))
+}
+
 /// The dearest zone to send to from `from`: what an unknown visitor's bytes are priced at.
 pub fn dearest_zone(from: Zone) -> Zone {
     Zone::ALL.into_iter().max_by(|a, b| accelerator_gb(from, *a).total_cmp(&accelerator_gb(from, *b))).expect("zones")
@@ -251,6 +305,11 @@ pub fn unit_price(meter: Meter, region: &str, zone: Option<Zone>) -> f64 {
         Meter::S3Get => s3(region).0,
         Meter::S3Put => s3(region).1,
         Meter::KmsDecrypts => KMS_REQUEST,
+        Meter::EdgeRequests => zone.map_or_else(cloudfront_dearest, cloudfront).0,
+        Meter::EdgeBytes => zone.map_or_else(cloudfront_dearest, cloudfront).1 / GB,
+        Meter::EdgeOriginBytes => zone.map_or_else(cloudfront_dearest, cloudfront).2 / GB,
+        Meter::EdgeFunctions => CLOUDFRONT_FUNCTION,
+        Meter::EdgeLogLines => CLOUDFRONT_LOG_LINE + KINESIS_PUT_UNIT,
     }
 }
 
@@ -333,6 +392,21 @@ mod tests {
         assert_eq!(cost(Meter::EgressBytes, "us-west-1", None, gb), cost(Meter::EgressBytes, "us-west-1", Some(Zone::AU), gb));
         // S3 in N. California is dearer.
         assert!(cost(Meter::S3Put, "us-west-1", None, 1000) > cost(Meter::S3Put, "us-east-1", None, 1000));
+        // Through CloudFront: a million HTTPS requests from the US $1.00, from Brazil $2.20; a GB
+        // to India $0.109, and India's uploads $0.16 a GB; unknown viewers at each part's dearest.
+        assert!((dollars(cost(Meter::EdgeRequests, "us-east-1", Some(Zone::NA), 1_000_000)) - 1.0).abs() < 1e-9);
+        assert!((dollars(cost(Meter::EdgeRequests, "us-east-1", Some(Zone::SA), 1_000_000)) - 2.2).abs() < 1e-9);
+        assert!((dollars(cost(Meter::EdgeBytes, "us-east-1", Some(Zone::IN), gb)) - 0.109).abs() < 1e-9);
+        assert!((dollars(cost(Meter::EdgeOriginBytes, "us-west-1", Some(Zone::IN), gb)) - 0.16).abs() < 1e-9);
+        assert_eq!(cost(Meter::EdgeRequests, "us-east-1", None, 1000), cost(Meter::EdgeRequests, "us-east-1", Some(Zone::SA), 1000));
+        assert_eq!(cost(Meter::EdgeBytes, "us-east-1", None, gb), cost(Meter::EdgeBytes, "us-east-1", Some(Zone::AP), gb));
+        assert_eq!(cost(Meter::EdgeOriginBytes, "us-east-1", None, gb), cost(Meter::EdgeOriginBytes, "us-east-1", Some(Zone::IN), gb));
+        assert!((dollars(cost(Meter::EdgeFunctions, "us-east-1", None, 1_000_000)) - 0.1).abs() < 1e-9);
+        // A million log lines: CloudFront's cent and Kinesis's 1.4.
+        assert!((dollars(cost(Meter::EdgeLogLines, "us-east-1", None, 1_000_000)) - 0.024).abs() < 1e-9);
+        for m in Meter::ALL {
+            assert_eq!(Meter::ALL.iter().filter(|n| n.name() == m.name()).count(), 1);
+        }
         // Rounded up: even one byte costs something.
         assert_eq!(cost(Meter::TunnelBytes, "us-east-1", None, 1), 1);
         assert_eq!(cost(Meter::TunnelBytes, "us-east-1", None, 0), 0);

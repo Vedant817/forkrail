@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use forkrail_common::install::project_key;
-use forkrail_common::routes::Routes;
 use forkrail_common::rules::bulk::{self, BulkRedirect, Table};
 use forkrail_common::rules::project::{self as rules_project, ProjectRule, RuleType};
 use forkrail_common::rules::{Engine, Files, Outcome, Request};
@@ -27,7 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::deploy::Ctx;
-use crate::state::{Project, ROUTES_KEY, now_rfc3339};
+use crate::state::{Project, now_rfc3339};
 use crate::statics;
 
 /// Versions kept of each set; older ones go (their objects stay until swept).
@@ -174,8 +173,7 @@ pub async fn publish(ctx: &Ctx, project: &str, set: Set, which: Option<&str>) ->
         }
     }
     let name = project.to_owned();
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             let entry = routes.projects.entry(name.clone()).or_default();
             match set {

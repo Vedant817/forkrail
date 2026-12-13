@@ -516,9 +516,14 @@ impl Budgets {
             {
                 published_at = Some(Instant::now());
                 if let Some(key) = &files.publish {
+                    // Each meter's month in all, for the guard: none read is none said, not zeros.
+                    let meters = match crate::sink::query(METERS_SQL).await {
+                        Some(Ok(text)) => Some(parse_meters(&text)),
+                        _ => None,
+                    };
                     let body = {
                         let state = self.state.lock().unwrap();
-                        ledger_json(&spent, &state.read_fn, state.since, state.month, &registry.here())
+                        ledger_json(&spent, &state.read_fn, meters.as_ref(), state.since, state.month, &registry.here())
                     };
                     crate::spend::ledger().s3(forkrail_common::prices::Meter::S3Put);
                     if let Err(e) = files.client.put_object().bucket(&files.bucket).key(key).content_type("application/json").body(body.into_bytes().into()).send().await {
@@ -665,13 +670,33 @@ fn parse_own(text: &[u8]) -> Option<(u32, HashMap<String, Nanos>)> {
     Some((month, projects))
 }
 
-/// What the guard reads (crates/guard/src/check.rs `Ledger`).
-fn ledger_json(spent: &HashMap<String, Nanos>, read_fn: &HashMap<String, Nanos>, since: Option<u64>, month: u32, region: &str) -> String {
+/// Each meter's month so far, every router's and every project's together: what it came to and
+/// how much of it. The guard holds AWS's bill and CloudFront's own counts against these.
+const METERS_SQL: &str = "SELECT meter, sum(cost_n), sum(quantity) FROM usage_1h WHERE hour >= toStartOfMonth(now('UTC')) GROUP BY meter FORMAT TabSeparated";
+
+/// METERS_SQL's answer: each meter's cost and quantity.
+fn parse_meters(text: &str) -> std::collections::BTreeMap<String, (Nanos, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let meter = cols.next().filter(|m| !m.is_empty())?;
+            Some((meter.to_owned(), (cols.next()?.trim().parse().ok()?, cols.next()?.trim().parse().ok()?)))
+        })
+        .collect()
+}
+
+/// What the guard reads (crates/guard/src/check.rs `Ledger`). `meters`: left out when they
+/// couldn't be read, so the guard doesn't take a failed read for a month of nothing.
+fn ledger_json(spent: &HashMap<String, Nanos>, read_fn: &HashMap<String, Nanos>, meters: Option<&std::collections::BTreeMap<String, (Nanos, u64)>>, since: Option<u64>, month: u32, region: &str) -> String {
     let projects: serde_json::Map<String, serde_json::Value> = spent
         .iter()
         .map(|(p, n)| (p.clone(), json!({ "total_n": n, "fn_n": read_fn.get(p).copied().unwrap_or(0) })))
         .collect();
-    json!({ "at": unix_now(), "month": month, "since": since, "region": region, "projects": projects }).to_string()
+    let mut ledger = json!({ "at": unix_now(), "month": month, "since": since, "region": region, "projects": projects });
+    if let Some(meters) = meters {
+        ledger["meters"] = meters.iter().map(|(m, (cost_n, quantity))| (m.clone(), json!({ "cost_n": cost_n, "quantity": quantity }))).collect::<serde_json::Map<String, serde_json::Value>>().into();
+    }
+    ledger.to_string()
 }
 /// And in the last hour.
 const HOUR_SQL: &str = "SELECT project, sum(cost_n) FROM usage WHERE time > now('UTC') - 3600 GROUP BY project FORMAT TabSeparated";
@@ -717,7 +742,13 @@ mod tests {
     fn the_month_and_what_the_guard_reads() {
         let (total, of_fn, since) = parse_month("shop\t5000\t3000\t1795050000\n\t40\t0\t1795046400\nbroken\n");
         assert_eq!((total["shop"], of_fn["shop"], total[""], since), (5000, 3000, 40, Some(1_795_046_400)));
-        let j: serde_json::Value = serde_json::from_str(&ledger_json(&total, &of_fn, since, 202611, "us-east-1")).unwrap();
+        let meters = parse_meters("edge_requests\t1200\t1000\nfn_mb_ms\t3000\t250000\n\t1\t1\nbroken\n");
+        assert_eq!((meters.len(), meters["edge_requests"], meters["fn_mb_ms"]), (2, (1200, 1000), (3000, 250_000)));
+        // Meters that couldn't be read aren't said at all.
+        let none: serde_json::Value = serde_json::from_str(&ledger_json(&total, &of_fn, None, since, 202611, "us-east-1")).unwrap();
+        assert!(none.get("meters").is_none());
+        let j: serde_json::Value = serde_json::from_str(&ledger_json(&total, &of_fn, Some(&meters), since, 202611, "us-east-1")).unwrap();
+        assert_eq!((j["meters"]["edge_requests"]["cost_n"].as_i64(), j["meters"]["edge_requests"]["quantity"].as_u64()), (Some(1200), Some(1000)));
         assert_eq!(j["since"].as_u64(), Some(1_795_046_400));
         assert_eq!((j["month"].as_u64(), j["projects"]["shop"]["total_n"].as_i64(), j["projects"]["shop"]["fn_n"].as_i64()), (Some(202611), Some(5000), Some(3000)));
     }

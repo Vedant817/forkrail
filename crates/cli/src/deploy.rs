@@ -127,7 +127,7 @@ pub struct DeployArgs {
 
 pub async fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     let started = Instant::now();
-    let dir = args.dir.canonicalize().with_context(|| format!("{}", args.dir.display()))?;
+    let dir = project_dir(&args.dir)?;
     let project = match args.project {
         Some(name) => name,
         None => project_from_dir(&dir)?,
@@ -453,8 +453,7 @@ pub async fn fill_route_details(ctx: &Ctx) -> Result<()> {
         println!("Every routing entry has its details.");
         return Ok(());
     }
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             for (id, (target, runtime, entry, created, skew_id)) in &details {
                 if let Some(d) = routes.deployments.get_mut(id) {
@@ -639,8 +638,7 @@ pub async fn rollback(ctx: &Ctx, project: &str, to: Option<&str>) -> Result<Stri
 async fn set_production(ctx: &Ctx, project: &str, id: &str, rollback: bool) -> Result<()> {
     let settings = ctx.store.settings().await?;
     let host = format!("{project}.{}", settings.base_domain);
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             match routes.deployments.get(id) {
                 Some(d) if d.project == project => {}
@@ -693,8 +691,7 @@ pub async fn limits(ctx: &Ctx, project: &str, max_workers: Option<Option<u32>>) 
             })
             .await?;
         let mut changed = 0;
-        ctx.store
-            .update::<Routes, _>(ROUTES_KEY, |routes| {
+        crate::edge::update_routes(ctx, |routes| {
                 let mut routes = routes.unwrap_or_default();
                 changed = 0;
                 for d in routes.deployments.values_mut().filter(|d| d.project == project) {
@@ -1008,10 +1005,65 @@ pub fn check_project(name: &str) -> Result<()> {
 
 /// What a terminal says once a preview is ready: how it goes to production, as `vercel` says
 /// `vercel --prod`; before the project's first production deployment, also that its domain
-/// answers nothing until then.
-pub fn preview_ready_note(project: &str, id: &str, has_production: bool) -> String {
-    let how = format!("`forkrail promote {id}` makes this preview production, or `forkrail deploy --prod` deploys production");
+/// answers nothing until then. `production` is the command that deploys the preview's source to
+/// production from here, when there is one (`production_command`).
+pub fn preview_ready_note(project: &str, id: &str, has_production: bool, production: Option<&str>) -> String {
+    let mut how = format!("`forkrail promote {id}` makes this preview production");
+    if let Some(command) = production {
+        how.push_str(&format!(", or `{command}` deploys production"));
+    }
     if has_production { format!("{project}'s production is unchanged: {how}") } else { format!("{project} has no production deployment yet, so its domain answers nothing: {how}") }
+}
+
+/// The command that deploys production of what `forkrail DIR --project NAME` deployed:
+/// `forkrail --prod` in the folder it was run in, with the folder as it was named when it was
+/// another (`dir` is its full path), and the project when it isn't the folder's name.
+pub fn production_command(named: &Path, dir: &Path, project: Option<&str>) -> String {
+    let here = std::env::current_dir().and_then(|cwd| cwd.canonicalize()).is_ok_and(|cwd| cwd == dir);
+    let folder = (!here).then(|| named.to_string_lossy());
+    let project = project.filter(|&p| project_from_dir(dir).ok().as_deref() != Some(p));
+    command_line(folder.as_deref(), project)
+}
+
+fn command_line(folder: Option<&str>, project: Option<&str>) -> String {
+    let mut words = vec!["forkrail".to_owned()];
+    words.extend(folder.map(shell_word));
+    if let Some(project) = project {
+        words.extend(["--project".to_owned(), shell_word(project)]);
+    }
+    words.push("--prod".to_owned());
+    words.join(" ")
+}
+
+/// `word` as a shell would read it back: as it is when nothing in it is special, else quoted.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./+=:,".contains(c) || (cfg!(windows) && c == '\\');
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else if cfg!(windows) {
+        format!("\"{word}\"")
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// The folder `forkrail deploy DIR` deploys, as a full path. Refused unless it's a folder, and
+/// when it's the home folder or the disk's root: `forkrail` alone deploys the folder it's run
+/// in, and every file in those would be uploaded.
+pub fn project_dir(dir: &Path) -> Result<PathBuf> {
+    let full = dir.canonicalize().with_context(|| format!("{}", dir.display()))?;
+    if !full.is_dir() {
+        bail!("{} isn't a folder: deploy takes a project's folder", dir.display());
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).and_then(|h| PathBuf::from(h).canonicalize().ok());
+    let what = if full.parent().is_none() {
+        "the disk's root"
+    } else if home.as_deref() == Some(full.as_path()) {
+        "your home folder"
+    } else {
+        return Ok(full);
+    };
+    bail!("{} is {what}, not a project: run forkrail in the project's folder, or name it (`forkrail DIR`)", full.display())
 }
 
 /// One of forkrail's lines: to the deployment's build log while one is being made (which shows
@@ -1041,6 +1093,46 @@ pub fn step(name: &str) {
 mod tests {
     use super::*;
     use crate::state::Summary;
+
+    #[test]
+    fn preview_note_says_how_to_deploy_production() {
+        assert_eq!(command_line(None, None), "forkrail --prod");
+        assert_eq!(command_line(Some("../app"), None), "forkrail ../app --prod");
+        assert_eq!(command_line(Some("/srv/shop"), Some("shop-2")), "forkrail /srv/shop --project shop-2 --prod");
+        if !cfg!(windows) {
+            assert_eq!(command_line(Some("my app"), None), "forkrail 'my app' --prod");
+            assert_eq!(command_line(Some("it's"), None), r"forkrail 'it'\''s' --prod");
+        }
+        // Deployed from the folder it was run in; the project named as its folder is.
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(production_command(Path::new("."), &cwd, None), "forkrail --prod");
+        let name = project_from_dir(&cwd).unwrap();
+        assert_eq!(production_command(Path::new("."), &cwd, Some(&name)), "forkrail --prod");
+        assert_eq!(production_command(Path::new("."), &cwd, Some("shop")), "forkrail --project shop --prod");
+        let other = cwd.parent().unwrap();
+        assert_eq!(production_command(Path::new(".."), other, None), "forkrail .. --prod");
+        let note = preview_ready_note("shop", "1223d40b", true, Some("forkrail --prod"));
+        assert_eq!(note, "shop's production is unchanged: `forkrail promote 1223d40b` makes this preview production, or `forkrail --prod` deploys production");
+        let note = preview_ready_note("shop", "1223d40b", false, None);
+        assert_eq!(note, "shop has no production deployment yet, so its domain answers nothing: `forkrail promote 1223d40b` makes this preview production");
+    }
+
+    #[test]
+    fn deploys_only_a_project_folder() {
+        let dir = package::TempDir::new("deploy-dir").unwrap();
+        std::fs::write(dir.path().join("index.html"), "hi").unwrap();
+        assert_eq!(project_dir(dir.path()).unwrap(), dir.path().canonicalize().unwrap());
+        assert!(project_dir(&dir.path().join("missing")).is_err());
+        let file = project_dir(&dir.path().join("index.html")).unwrap_err().to_string();
+        assert!(file.contains("isn't a folder"), "{file}");
+        let root = std::env::current_dir().unwrap().ancestors().last().unwrap().to_path_buf();
+        let refused = project_dir(&root).unwrap_err().to_string();
+        assert!(refused.contains("the disk's root"), "{refused}");
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty() && Path::new(h).parent().is_some()) {
+            let refused = project_dir(Path::new(&home)).unwrap_err().to_string();
+            assert!(refused.contains("your home folder"), "{refused}");
+        }
+    }
 
     fn summary(id: &str, target: Target) -> Summary {
         Summary { id: id.into(), target, created: String::new(), version: "1".into(), status: Status::Ready }

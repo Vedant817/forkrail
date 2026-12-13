@@ -639,8 +639,7 @@ where
         return Ok(moved);
     }
     let gone: BTreeSet<&str> = moved.iter().map(String::as_str).collect();
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             routes.hosts.retain(|_, d| !gone.contains(d.as_str()));
             routes.deployments.retain(|d, _| !gone.contains(d.as_str()));
@@ -897,8 +896,7 @@ pub async fn restore(ctx: &Ctx, id: &str) -> Result<Restored> {
         // With the project's cap on requests per worker as it is now, as its other deployments have.
         let mut route = route.clone();
         route.follow_max_inflight(p.max_inflight);
-        ctx.store
-            .update::<Routes, _>(ROUTES_KEY, |routes| {
+        crate::edge::update_routes(ctx, |routes| {
                 let mut routes = routes.unwrap_or_default();
                 given.clear();
                 routes.deployments.insert(id.to_owned(), route.clone());

@@ -1,0 +1,19 @@
+{
+  "name": "forkrail",
+  "owner": {
+    "name": "Forkrail",
+    "url": "https://forkrail.com"
+  },
+  "metadata": {
+    "description": "Deploy, debug and roll back web apps on Forkrail from Claude Code."
+  },
+  "plugins": [
+    {
+      "name": "forkrail",
+      "source": "./plugins/forkrail",
+      "description": "Deploy a folder to Forkrail, read why a build failed, read the app's logs, roll back, and set env vars and domains, through the forkrail CLI's MCP server.",
+      "category": "deployment",
+      "homepage": "https://forkrail.com/docs/agents"
+    }
+  ]
+}

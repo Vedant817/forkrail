@@ -63,11 +63,34 @@ pub const DEFAULT_PAGES_DIR: &str = "/var/lib/forkrail/pages";
 /// What the client is told about the cache, with Vercel's values (apps and Vercel's own examples
 /// read it: on-demand revalidation succeeds only on `REVALIDATED`).
 pub const STATUS_HEADER: HeaderName = HeaderName::from_static("x-vercel-cache");
+const FORKRAIL_CDN_CACHE_CONTROL: HeaderName = HeaderName::from_static("forkrail-cdn-cache-control");
 const VERCEL_CDN_CACHE_CONTROL: HeaderName = HeaderName::from_static("vercel-cdn-cache-control");
+const NETLIFY_CDN_CACHE_CONTROL: HeaderName = HeaderName::from_static("netlify-cdn-cache-control");
 const CDN_CACHE_CONTROL: HeaderName = HeaderName::from_static("cdn-cache-control");
+/// The headers that speak to the CDN before `Cache-Control` does, the first an answer has: the
+/// platform's own name, then the ones an app written for Vercel or for Netlify already sends
+/// (each of them reads its own name first, then `CDN-Cache-Control`), then the one for any CDN.
+const TARGETED: [HeaderName; 4] = [FORKRAIL_CDN_CACHE_CONTROL, VERCEL_CDN_CACHE_CONTROL, NETLIFY_CDN_CACHE_CONTROL, CDN_CACHE_CONTROL];
+/// The ones only the platform reads, never passed on (`CDN-Cache-Control` is: it speaks to every
+/// CDN the answer goes through).
+const PLATFORM_CDN_CACHE_CONTROL: [HeaderName; 3] = [FORKRAIL_CDN_CACHE_CONTROL, VERCEL_CDN_CACHE_CONTROL, NETLIFY_CDN_CACHE_CONTROL];
 /// An answer's cache tags (comma-separated), which Vercel reads and never passes on: kept with
 /// the answer, which purges by tag read (`tags.rs`).
 pub const CACHE_TAG: HeaderName = HeaderName::from_static(forkrail_common::purge::CACHE_TAG_HEADER);
+const FORKRAIL_CACHE_TAG: HeaderName = HeaderName::from_static("forkrail-cache-tag");
+const NETLIFY_CACHE_TAG: HeaderName = HeaderName::from_static("netlify-cache-tag");
+const ANY_CACHE_TAG: HeaderName = HeaderName::from_static("cache-tag");
+/// Every header an answer may name its cache tags in: the platform's own, Vercel's, and Netlify's
+/// two (`Cache-Tag` is also what other CDNs read, so it alone is passed on). An answer's tags are
+/// all of them together.
+pub static CACHE_TAGS: [HeaderName; 4] = [FORKRAIL_CACHE_TAG, CACHE_TAG, NETLIFY_CACHE_TAG, ANY_CACHE_TAG];
+/// The ones only the platform reads.
+const PLATFORM_CACHE_TAGS: [HeaderName; 3] = [FORKRAIL_CACHE_TAG, CACHE_TAG, NETLIFY_CACHE_TAG];
+
+/// An answer's cache tags, from every header that may name them.
+pub fn tags_in(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    CACHE_TAGS.iter().flat_map(|name| headers.get_all(name)).filter_map(|v| std::str::from_utf8(v.as_bytes()).ok()).flat_map(forkrail_common::purge::split_tags)
+}
 /// What Vercel answers when a function sets no caching: neither the CDN nor the browser keeps it.
 pub const DEFAULT_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
 /// The largest CDN answer kept, and the largest page (Vercel's `FALLBACK_BODY_TOO_LARGE`).
@@ -220,14 +243,13 @@ fn seconds(found: &[(String, Option<String>)], name: &str) -> Option<u64> {
     found.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_deref()?.parse::<u64>().ok()).map(|s| s.min(MAX_TTL_S))
 }
 
-/// Whether an answer may be kept by the CDN, and for how long: by the first of
-/// `Vercel-CDN-Cache-Control`, `CDN-Cache-Control` and `Cache-Control` it has. The targeted two
-/// keep it for `s-maxage` or `max-age`; `Cache-Control` only for `s-maxage` (`max-age` is the
-/// browser's). `private`, `no-cache` and `no-store` keep nothing.
+/// Whether an answer may be kept by the CDN, and for how long: by the first it has of
+/// `Forkrail-CDN-Cache-Control`, `Vercel-CDN-Cache-Control`, `Netlify-CDN-Cache-Control`,
+/// `CDN-Cache-Control` and `Cache-Control`. The targeted four keep it for `s-maxage` or
+/// `max-age`; `Cache-Control` only for `s-maxage` (`max-age` is the browser's). `private`,
+/// `no-cache` and `no-store` keep nothing.
 pub fn cdn_ttl(headers: &HeaderMap) -> Option<Ttl> {
-    let (value, targeted) = [(VERCEL_CDN_CACHE_CONTROL, true), (CDN_CACHE_CONTROL, true), (CACHE_CONTROL, false)]
-        .into_iter()
-        .find_map(|(name, targeted)| joined(headers, &name).map(|v| (v, targeted)))?;
+    let (value, targeted) = TARGETED.iter().map(|name| (name, true)).chain([(&CACHE_CONTROL, false)]).find_map(|(name, targeted)| joined(headers, name).map(|v| (v, targeted)))?;
     let found = directives(&value);
     if found.iter().any(|(k, _)| matches!(k.as_str(), "private" | "no-cache" | "no-store")) {
         return None;
@@ -340,7 +362,7 @@ pub fn token_matches(hash: &str, token: &str) -> bool {
 /// `Vercel-CDN-Cache-Control`; `Cache-Control` without the CDN's directives when it's the only
 /// caching header; and with `defaults`, `public, max-age=0, must-revalidate` when nothing's left.
 pub fn client_headers(headers: &mut HeaderMap, defaults: bool) {
-    let targeted = headers.contains_key(&VERCEL_CDN_CACHE_CONTROL) || headers.contains_key(&CDN_CACHE_CONTROL);
+    let targeted = TARGETED.iter().any(|name| headers.contains_key(name));
     platform_headers(headers);
     if !targeted && let Some(value) = joined(headers, &CACHE_CONTROL) {
         let kept: Vec<&str> = value
@@ -380,10 +402,12 @@ pub fn uncacheable_headers(headers: &mut HeaderMap, status: Status, defaults: bo
 }
 
 /// Headers only the platform reads, taken off every answer a client gets (Vercel's CDN does, seen:
-/// Astro's `vercel-cache-tag`): `Vercel-CDN-Cache-Control` and the cache tags.
+/// Astro's `vercel-cache-tag`; Netlify's takes its own two off): the platform's, Vercel's and
+/// Netlify's CDN-Cache-Control and cache tags.
 pub fn platform_headers(headers: &mut HeaderMap) {
-    headers.remove(&VERCEL_CDN_CACHE_CONTROL);
-    headers.remove(&CACHE_TAG);
+    for name in PLATFORM_CDN_CACHE_CONTROL.iter().chain(&PLATFORM_CACHE_TAGS) {
+        headers.remove(name);
+    }
 }
 
 /// `age` and `x-vercel-cache`, on an answer from the cache or a function.
@@ -1019,6 +1043,25 @@ mod tests {
         }
         // At most a year.
         assert_eq!(cdn_ttl(&headers(&[("cache-control", "s-maxage=99999999999")])).map(|t| t.fresh), Some(MAX_TTL_S));
+        // The platform's own name first, then Vercel's, then Netlify's, then any CDN's: an app
+        // written for either host is kept as it was there.
+        let all = [("cache-control", "s-maxage=5"), ("cdn-cache-control", "max-age=60"), ("netlify-cdn-cache-control", "max-age=120"), ("vercel-cdn-cache-control", "max-age=300"), ("forkrail-cdn-cache-control", "max-age=600")];
+        for (from, fresh) in [(0, 600), (1, 300), (2, 120), (3, 60), (4, 5)] {
+            assert_eq!(cdn_ttl(&headers(&all[..all.len() - from])).map(|t| t.fresh), Some(fresh));
+        }
+        // Netlify's directives: `durable` is its own and says nothing here; `public` neither.
+        let h = headers(&[("cache-control", "public, max-age=0, must-revalidate"), ("netlify-cdn-cache-control", "public, durable, s-maxage=31536000, stale-while-revalidate=60")]);
+        assert_eq!(cdn_ttl(&h), Some(Ttl { fresh: MAX_TTL_S, stale_while_revalidate: 60 }));
+        assert_eq!(cdn_ttl(&headers(&[("netlify-cdn-cache-control", "private, max-age=60")])), None);
+    }
+
+    #[test]
+    fn tags_come_from_every_name_an_app_may_use() {
+        let h = headers(&[("vercel-cache-tag", "a, b"), ("netlify-cache-tag", "c"), ("cache-tag", "d,e"), ("forkrail-cache-tag", "f")]);
+        let mut tags: Vec<&str> = tags_in(&h).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, ["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(tags_in(&headers(&[("x-tag", "a")])).count(), 0);
     }
 
     #[test]
@@ -1034,19 +1077,27 @@ mod tests {
         let mut h = headers(&[("cache-control", "max-age=10, s-maxage=60"), ("vercel-cdn-cache-control", "max-age=60"), ("cdn-cache-control", "max-age=5")]);
         client_headers(&mut h, true);
         assert_eq!((h["cache-control"].to_str().unwrap(), h.get("vercel-cdn-cache-control"), h["cdn-cache-control"].to_str().unwrap()), ("max-age=10, s-maxage=60", None, "max-age=5"));
+        // The same with the platform's own name or Netlify's: read here, never passed on.
+        for name in ["forkrail-cdn-cache-control", "netlify-cdn-cache-control"] {
+            let mut h = headers(&[("cache-control", "max-age=10, s-maxage=60"), (name, "max-age=60")]);
+            client_headers(&mut h, true);
+            assert_eq!((h["cache-control"].to_str().unwrap(), h.get(name)), ("max-age=10, s-maxage=60", None), "{name}");
+        }
         // Something else stays as written.
         let mut h = headers(&[("cache-control", "private, no-store")]);
         client_headers(&mut h, true);
         assert_eq!(h["cache-control"], "private, no-store");
         // Cache tags are the platform's, on any answer (seen: Vercel never passes Astro's on).
         for keep in [true, false] {
-            let mut h = headers(&[("vercel-cache-tag", "posts,post-1"), ("x-app", "1")]);
+            let mut h = headers(&[("vercel-cache-tag", "posts,post-1"), ("netlify-cache-tag", "posts"), ("forkrail-cache-tag", "posts"), ("cache-tag", "posts"), ("x-app", "1")]);
             if keep {
                 client_headers(&mut h, true);
             } else {
                 uncacheable_headers(&mut h, Status::Miss, true);
             }
-            assert!(!h.contains_key("vercel-cache-tag") && h.contains_key("x-app"));
+            assert!(!h.contains_key("vercel-cache-tag") && !h.contains_key("netlify-cache-tag") && !h.contains_key("forkrail-cache-tag") && h.contains_key("x-app"));
+            // `Cache-Tag` is every CDN's: it goes on, as Netlify sends it on.
+            assert_eq!(h["cache-tag"], "posts");
         }
     }
 

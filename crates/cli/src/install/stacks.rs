@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn parameters_are_read_from_the_template() {
         let names = declared_parameters(template("guard").unwrap());
-        assert_eq!(names, vec!["CodeKey", "Regions", "Accelerator", "EveryMinutes", "ReservedConcurrency"]);
+        assert_eq!(names, vec!["CodeKey", "Regions", "Accelerator", "Distribution", "BillAccount", "EveryMinutes", "ReservedConcurrency"]);
         assert!(declared_parameters(template("secrets").unwrap()).is_empty());
     }
 }

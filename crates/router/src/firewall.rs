@@ -164,6 +164,16 @@ impl Firewalls {
         loaded.install.as_ref().is_some_and(|f| !f.is_empty()) || loaded.projects.get(project).is_some_and(|f| !f.is_empty())
     }
 
+    /// Whether the install's firewall or `project`'s could answer another visitor asking for the
+    /// same URL differently from this one (`Firewall::tells_visitors_apart`): CloudFront may keep
+    /// an answer only where it couldn't (`edge_cache.rs`). An address a rule holds off for a
+    /// while is told apart by that rule, which says yes for everything; a rate limit's hold
+    /// isn't: a limit counts what reaches the routers, and a kept answer never does.
+    pub fn tells_visitors_apart(&self, project: &str, req: &Request) -> bool {
+        let loaded = self.loaded.read().unwrap().clone();
+        loaded.install.as_ref().is_some_and(|f| f.tells_visitors_apart(req)) || loaded.projects.get(project).is_some_and(|f| f.tells_visitors_apart(req))
+    }
+
     /// Judge a request to `project` (empty for a host no project has). `count`: whether rate
     /// limits count it (port 80's requests aren't counted: they come back over HTTPS).
     pub fn judge(&self, project: &str, req: &Request, count: bool) -> Judged {
@@ -417,36 +427,73 @@ mod tests {
     }
 
     fn judged(f: &Firewalls, project: &str, ip: &str, path: &str, challenge_passed: bool) -> Judged {
+        asked(ip, path, challenge_passed, |request| f.judge(project, request, true))
+    }
+
+    /// A GET for `path` from `ip`, as the firewall sees it.
+    fn asked<T>(ip: &str, path: &str, challenge_passed: bool, then: impl FnOnce(&Request) -> T) -> T {
         let headers = hyper::HeaderMap::new();
-        f.judge(
-            project,
-            &Request {
-                method: "GET",
-                host: "app.forkrail.com",
-                raw_path: path,
-                target_path: None,
-                query: None,
-                headers: &headers,
-                ip: ip.parse().unwrap(),
-                protocol: "HTTP/2.0",
-                scheme: "https",
-                environment: "production",
-                region: "us-east-1",
-                continent: None,
-                country: None,
-                country_region: None,
-                city: None,
-                asn: None,
-                ja4: None,
-                rate_limit_api: None,
-                challenge_passed,
-            },
-            true,
-        )
+        then(&Request {
+            method: "GET",
+            host: "app.forkrail.com",
+            raw_path: path,
+            target_path: None,
+            query: None,
+            headers: &headers,
+            ip: ip.parse().unwrap(),
+            protocol: "HTTP/2.0",
+            scheme: "https",
+            environment: "production",
+            region: "us-east-1",
+            continent: None,
+            country: None,
+            country_region: None,
+            city: None,
+            asn: None,
+            ja4: None,
+            rate_limit_api: None,
+            challenge_passed,
+        })
     }
 
     fn rule(id: &str, path: &str, mitigate: serde_json::Value) -> serde_json::Value {
         json!({"id": id, "name": id, "conditionGroup": [{"conditions": [{"type": "path", "op": "eq", "value": path}]}], "action": {"mitigate": mitigate}})
+    }
+
+    /// What CloudFront may keep of a project with a firewall (`edge_cache.rs`): everything but
+    /// what a rule could answer differently for the next visitor of the same URL.
+    #[test]
+    fn a_rule_about_the_path_alone_tells_no_visitors_apart_and_one_about_the_visitor_does() {
+        let f = Firewalls::new();
+        let apart = |project: &str, path: &str| asked("192.0.2.1", path, false, |request| f.tells_visitors_apart(project, request));
+        // No firewall anywhere.
+        assert!(!apart("app", "/"));
+        // The install's rules about paths (the secret-probing paths every project gets) and a
+        // project's own, a rate limit among them: active, and nothing is kept from CloudFront.
+        let limit = json!({"action": "rate_limit", "rateLimit": {"algo": "fixed_window", "window": 60, "limit": 100, "keys": ["ip"]}, "actionDuration": "5m"});
+        f.set(
+            Some(firewall(json!({"rules": [rule("env", "/.env", json!({"action": "deny"}))]}))),
+            vec![("app", firewall(json!({"rules": [rule("login", "/api/login", limit), rule("old", "/old", json!({"action": "redirect", "redirect": {"location": "/new", "permanent": true}}))]})))],
+        );
+        assert!(f.active("app"));
+        for path in ["/", "/assets/app.js", "/.env", "/api/login", "/old"] {
+            assert!(!apart("app", path), "{path}");
+        }
+        // A rate limit's hold on an address changes nothing of that.
+        f.hold(Some("app".to_owned()), "192.0.2.1".parse().unwrap(), Duration::from_secs(300), "login", Held::RateLimited);
+        assert!(judge(&f, "app", "192.0.2.1", "/").held);
+        assert!(!apart("app", "/assets/app.js"));
+        // A project's block by address: its own answers only, on every path.
+        f.set(
+            Some(firewall(json!({"rules": [rule("env", "/.env", json!({"action": "deny"}))]}))),
+            vec![("shop", firewall(json!({"ips": [{"hostname": "*", "ip": "198.51.100.0/24", "action": "deny"}]})))],
+        );
+        assert!(apart("shop", "/assets/app.js"));
+        assert!(!apart("app", "/assets/app.js"));
+        // The install's: every project's.
+        f.set(Some(firewall(json!({"rules": [rule("ch", "/checkout", json!({"action": "challenge"}))]}))), vec![]);
+        assert!(apart("app", "/checkout") && apart("shop", "/checkout"));
+        assert!(!apart("app", "/"));
     }
 
     #[test]

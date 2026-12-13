@@ -418,6 +418,22 @@ async fn spend_paused(ctx: &Ctx, records: &[Value], started: Instant) -> Value {
         let id = record.get("messageId").and_then(Value::as_str).unwrap_or_default().to_owned();
         let event: Value = record.get("body").and_then(Value::as_str).and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default();
         let payload = &event["payload"];
+        // An app purged everything of its project while it ran (the router's `edge_cache.rs`):
+        // what CloudFront stored of the project goes too. Nothing of the table's changes.
+        if let (Some("edge.purge"), Some(project)) = (event["type"].as_str(), payload["project"].as_str()) {
+            let about = json!({"project": project});
+            let dropped = match forkrail_cli::deploy::check_project(project) {
+                Ok(()) => forkrail_cli::edge::drop_projects(ctx, &[project.to_owned()].into()).await,
+                Err(e) => Err(e),
+            };
+            match dropped {
+                Ok(()) => log("edge_purge", Some("router"), &about, Ok(()), started),
+                // Not sent back to the queue: the copies run out by themselves, and a call that
+                // keeps failing would be made again and again.
+                Err(e) => log("edge_purge", Some("router"), &about, Err(&format!("{e:#}")), started),
+            }
+            continue;
+        }
         let op = match (event["type"].as_str(), payload["project"].as_str(), payload["reason"].as_str()) {
             (Some("spend.paused"), Some(project), Some(reason)) => SpendOp::Paused {
                 project: project.to_owned(),

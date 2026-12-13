@@ -12,7 +12,9 @@ aws-sdk-ssm = "1.133.0"
 # Deployment protection's tokens: base64url parts, Ed25519 signatures (protection.rs).
 base64 = "0.22.1"
 bytes = "1.12.1"
-# Batches of app logs to ClickHouse in another region are compressed (sink.rs).
+# Batches of app logs to ClickHouse in another region are compressed (sink.rs), and so are apps'
+# answers to clients that take it (compress.rs).
+brotli = "9.1.1"
 flate2 = "1.1.11"
 forkrail-common = { version = "0.1.0", path = "../common", features = ["rules", "domains", "images"] }
 http-body-util = "0.1.5"
@@ -41,3 +43,4 @@ socket2 = { version = "0.6", features = ["all"] }
 maxminddb = { version = "0.32", default-features = false, features = ["mmap"] }
 memmap2 = "0.9"
 aws-sdk-sqs = "1.121.0"
+aws-sdk-kinesis = "1.133.0"

@@ -21,8 +21,12 @@
 //                                              budget's, 40: lib.mjs ONCE_A_MONTH)
 //
 // A webhook delivery that fails is put back on the queue for its next try (lib.mjs RETRY_AFTER_S),
-// up to a day after the event. Webhooks reach public HTTPS addresses only: the host is resolved,
-// every address checked, and the connection made to the checked one.
+// up to a day after the event: one new message a try. SQS delays a message 15 minutes at most, so
+// one back before it's due is hidden until then (ChangeMessageVisibility) rather than sent again:
+// Lambda's recursion detection counts every message this function sends to its own queue as a
+// turn of a loop and stops the chain at about 16, which 15-minute hops reached after 3.5 hours.
+// Webhooks reach public HTTPS addresses only: the host is resolved, every address checked, and the
+// connection made to the checked one.
 
 import { randomBytes } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
@@ -31,10 +35,10 @@ import https from 'node:https'
 import { BatchGetItemCommand, DeleteItemCommand, DynamoDBClient, GetItemCommand, PutItemCommand, QueryCommand, UpdateItemCommand } from '@aws-sdk/client-dynamodb'
 import { DecryptCommand, KMSClient } from '@aws-sdk/client-kms'
 import { CreateEmailIdentityCommand, GetAccountCommand, GetEmailIdentityCommand, SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2'
-import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs'
+import { ChangeMessageVisibilityCommand, SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs'
 import { marshall, unmarshall } from '@aws-sdk/util-dynamodb'
 
-import { MAX_DELAY_S, NOTIFIED, ONCE_A_MONTH, TIMEOUT_MS, allows, email, fromHeader, isPublicAddress, message, nextTry, recipients, sign, urlProblem, wants } from './lib.mjs'
+import { MAX_DELAY_S, NOTIFIED, ONCE_A_MONTH, TIMEOUT_MS, allows, email, fromHeader, holdFor, isPublicAddress, message, nextTry, recipients, sign, urlProblem, wants } from './lib.mjs'
 
 const TABLE = process.env.WEB_TABLE || 'forkrail-web'
 const QUEUE_URL = process.env.EVENTS_QUEUE_URL || ''
@@ -242,7 +246,7 @@ async function deliver(webhook, event, attempt) {
   return { ok, status: result.status, ms: result.ms, ...(result.error ? { error: result.error } : {}) }
 }
 
-/** Put a delivery back on the queue to be tried at `due` (ms), in steps of at most 15 minutes. */
+/** Put a delivery on the queue to be tried at `due` (ms): delayed up to 15 minutes, then held (handleDelivery). */
 async function later(message, due) {
   const delay = Math.max(0, Math.min(MAX_DELAY_S, Math.ceil((due - Date.now()) / 1000)))
   await sqs.send(new SendMessageCommand({ QueueUrl: QUEUE_URL, MessageBody: JSON.stringify(message), DelaySeconds: delay }))
@@ -310,9 +314,15 @@ async function handleEvent(event) {
   }
 }
 
-async function handleDelivery(m) {
-  // Not due yet: a wait longer than SQS's longest delay.
-  if (m.due && m.due - Date.now() > 5000) return later(m, m.due)
+/** A delivery from the queue: tried if it's due; if not, hidden until it is and `'held'`. */
+async function handleDelivery(m, receiptHandle) {
+  // Not due yet (a wait longer than SQS's longest delay): the same message, hidden until it is.
+  // Sent again instead, each 15 minutes would be another turn of a loop to Lambda (see the top).
+  const hold = holdFor(m.due)
+  if (hold > 0) {
+    await sqs.send(new ChangeMessageVisibilityCommand({ QueueUrl: QUEUE_URL, ReceiptHandle: receiptHandle, VisibilityTimeout: hold }))
+    return 'held'
+  }
   const webhook = await getItem('notify', `webhook#${m.webhook}`)
   if (!webhook || !wants(webhook, m.event)) return
   await deliverAndRetry(webhook, m.event, m.attempt)
@@ -392,8 +402,10 @@ export async function handler(input) {
   await Promise.all(input.Records.map(async (record) => {
     try {
       const body = JSON.parse(record.body)
-      if (body.kind === 'delivery') await handleDelivery(body)
-      else await handleEvent(body)
+      if (body.kind === 'delivery') {
+        // Held: reported as not done, so Lambda leaves it on the queue, hidden until it's due.
+        if ((await handleDelivery(body, record.receiptHandle)) === 'held') failures.push({ itemIdentifier: record.messageId })
+      } else await handleEvent(body)
     } catch (e) {
       console.log(JSON.stringify({ failed: record.messageId, error: said(e) }))
       // A message that isn't JSON or an event won't get better: dropped, not retried.

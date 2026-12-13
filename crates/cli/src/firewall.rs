@@ -252,8 +252,7 @@ async fn publish(ctx: &Ctx, scope: Option<&str>, which: Option<&str>) -> Result<
         }
     }
     let name = scope.map(str::to_owned);
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             match &name {
                 None => routes.firewall = live_id.clone(),
@@ -535,9 +534,7 @@ async fn mitigations(ctx: &Ctx, scope: Option<&str>, op: FirewallOp, actor: Opti
         let routes = ctx.store.get_value::<Routes>(ROUTES_KEY).await?.unwrap_or_default();
         return Ok(show(&routes));
     }
-    let routes = ctx
-        .store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    let routes = crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             change_mitigations(&mut routes, scope, &op, actor, now)?;
             Ok(routes)

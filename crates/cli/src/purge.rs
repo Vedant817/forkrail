@@ -122,9 +122,7 @@ pub async fn run(ctx: &Ctx, op: CacheOp, actor: Option<&str>) -> Result<Value> {
         return Ok(json!(View { project, purges }));
     };
     let kept = purge.clone();
-    let routes = ctx
-        .store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    let routes = crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             add(&mut routes, &project, kept.clone());
             routes.validate().map_err(anyhow::Error::msg)?;

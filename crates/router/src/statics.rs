@@ -295,6 +295,8 @@ impl Statics {
         if let Some(status) = status {
             *response.status_mut() = status;
         }
+        // Its compressed copies were made at build, when they paid: the router doesn't make others.
+        response.extensions_mut().insert(crate::compress::AsIs);
         Some(Served { response, bytes: if *method == Method::HEAD { 0 } else { len }, encoding: encoding.header(), not_modified: false })
     }
 

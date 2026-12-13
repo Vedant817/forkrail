@@ -176,9 +176,7 @@ pub async fn update(ctx: &Ctx, project: &str, change: &Change) -> Result<View> {
         Some(None) => Some(None),
         None => None,
     };
-    let routes = ctx
-        .store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    let routes = crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             let entry = routes.projects.entry(project.to_owned()).or_default();
             let s = entry.skew.get_or_insert_with(SkewProtection::default);

@@ -48,11 +48,15 @@ pub(super) struct Fill {
     /// A public file Next's server answers (its middleware may match it): its `cache-control`
     /// goes out as the app set it, as Vercel serves a file.
     file: bool,
+    /// The request came through CloudFront and nothing looked at the visitor on its way
+    /// (`AccessLog::edge_ok`): if the answer is kept here as a CDN answer, CloudFront may keep
+    /// it too, for as long (`edge_keep`).
+    edge: bool,
 }
 
 impl Fill {
     fn label(label: Status, cacheable: bool) -> Fill {
-        Fill { label, cacheable, keep: None, route: Box::default(), raw: false, next: false, file: false }
+        Fill { label, cacheable, keep: None, route: Box::default(), raw: false, next: false, file: false, edge: false }
     }
 }
 
@@ -414,7 +418,7 @@ async fn page(
 /// or `REVALIDATED` for a page a purge deleted).
 fn fill_here(keep: Keep, label: Status, effects: &mut Effects, log: &mut AccessLog) -> Option<Response<ResponseBody>> {
     let route = route_of(effects);
-    effects.cache = Some(Fill { label, cacheable: true, keep: Some(keep), route, raw: false, next: false, file: false });
+    effects.cache = Some(Fill { label, cacheable: true, keep: Some(keep), route, raw: false, next: false, file: false, edge: false });
     log.cache = Some(label.as_str());
     None
 }
@@ -788,7 +792,7 @@ async fn render_streamed(proxy: &Arc<Proxy>, cache: &Arc<ResponseCache>, pool: &
     pool.logs().begin(&log.request_id);
     log.app_logs = Some(pool.logs().clone());
     let (tx, rx) = oneshot::channel();
-    let effects = Effects { cache: Some(Fill { label: Status::Miss, cacheable: true, keep: None, route: Box::default(), raw: true, next: false, file: false }), ..effects };
+    let effects = Effects { cache: Some(Fill { label: Status::Miss, cacheable: true, keep: None, route: Box::default(), raw: true, next: false, file: false, edge: false }), ..effects };
     let body = UpstreamBody::Buffered { bytes: Bytes::new(), _room: None };
     tokio::spawn(exchange(head, body, pool.clone(), Version::HTTP_11, proxy.clone(), log, effects, tx));
     let Ok(response) = rx.await else { return Answer::Failed };
@@ -888,7 +892,7 @@ async fn cdn(
     }
     let route = route_of(effects);
     let keep = Keep { deployment: deployment.to_owned(), what: What::Cdn { base, request: head.headers.clone() }, guard: None, from: None, local: false };
-    effects.cache = Some(Fill { label, cacheable: true, keep: Some(keep), route, raw: false, next: false, file: false });
+    effects.cache = Some(Fill { label, cacheable: true, keep: Some(keep), route, raw: false, next: false, file: false, edge: log.edge_ok() });
     log.cache = Some(label.as_str());
     None
 }
@@ -951,6 +955,12 @@ pub(super) fn after(proxy: &Proxy, fill: Option<Fill>, response: Response<Respon
         nextjs_headers::not_modified_headers(&mut parts.headers);
     }
     let Some((hash, entry, limit)) = planned else { return Response::from_parts(parts, body) };
+    // Kept here: CloudFront may keep it as long, when the request came through it.
+    if fill.edge
+        && let Some(keep) = edge_keep(&entry, cache::now_ms())
+    {
+        parts.extensions.insert(keep);
+    }
     let (guard, from) = fill.keep.map_or((None, None), |k| (k.guard, k.from));
     // Nothing more to come (a HEAD's answer): kept now, as it is.
     if body.is_end_stream() {
@@ -980,6 +990,7 @@ fn own_headers(headers: &HeaderMap) -> HeaderMap {
     let mut own = headers.clone();
     own.remove(REQUEST_ID);
     own.remove(DEPLOYMENT_HEADER);
+    own.remove(forkrail_common::EDGE_TAG_HEADER);
     strip_hop_by_hop(&mut own);
     own
 }
@@ -1142,7 +1153,7 @@ async fn render(proxy: &Arc<Proxy>, cache: &Arc<ResponseCache>, pool: &Arc<Pool>
     pool.logs().begin(&log.request_id);
     log.app_logs = Some(pool.logs().clone());
     let (tx, rx) = oneshot::channel();
-    let effects = Effects { cache: Some(Fill { label: Status::Miss, cacheable: true, keep: None, route: Box::default(), raw: true, next: false, file: false }), ..effects };
+    let effects = Effects { cache: Some(Fill { label: Status::Miss, cacheable: true, keep: None, route: Box::default(), raw: true, next: false, file: false, edge: false }), ..effects };
     let body = UpstreamBody::Buffered { bytes: Bytes::new(), _room: None };
     tokio::spawn(exchange(head, body, pool.clone(), Version::HTTP_11, proxy.clone(), log, effects, tx));
     let response = rx.await.ok()?;
@@ -1202,11 +1213,25 @@ fn background(log: &AccessLog, pool: &Pool) -> AccessLog {
     own
 }
 
+/// What CloudFront may keep of a CDN answer the response cache holds: the answer, for the whole
+/// seconds it stays fresh here (`edge_cache.rs`). Nothing of a page (the routers revalidate
+/// those by path and tag), nor of an answer with cache tags: a purge by tag reaches the routers'
+/// copies, not CloudFront's.
+fn edge_keep(entry: &Entry, now: u64) -> Option<crate::edge_cache::Keep> {
+    if entry.page || cache::tags_in(&entry.headers).next().is_some() {
+        return None;
+    }
+    let seconds = entry.fresh_until?.saturating_sub(now) / 1000;
+    (seconds > 0).then_some(crate::edge_cache::Keep::For(seconds))
+}
+
 /// A kept page or answer, served.
 fn serve(cache: &ResponseCache, entry: &Entry, label: Status, method: &Method, request: &HeaderMap, route: &Effects, log: &mut AccessLog) -> Response<ResponseBody> {
     let response = respond(cache, entry.status, entry.headers.clone(), entry.body.clone(), entry.age(cache::now_ms()), label, method, Some(request), route);
     log.function = None;
     log.cache = Some(label.as_str());
+    // A fresh copy is everyone's for the time it has left (a stale one is being made again).
+    log.edge_keep = (label == Status::Hit).then(|| edge_keep(entry, cache::now_ms())).flatten();
     log.bytes_out = if *method == Method::HEAD || response.status() == StatusCode::NOT_MODIFIED { 0 } else { entry.body.len() as u64 };
     log_now(log, response, "cache")
 }
@@ -1277,6 +1302,31 @@ async fn fallback_page(proxy: &Proxy, cache: &ResponseCache, prerender: &Prerend
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `edge_keep`: what CloudFront may keep of a CDN answer the response cache holds.
+    #[test]
+    fn cloudfront_may_keep_a_fresh_untagged_answer_for_the_time_it_has_left() {
+        use crate::edge_cache::Keep;
+        let entry = |fresh_until: Option<u64>, page: bool, tags: Option<(&'static str, &'static str)>| {
+            let mut headers = HeaderMap::new();
+            if let Some((name, value)) = tags {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            Entry { status: StatusCode::OK, headers, body: Bytes::new(), stored_ms: 1_000, fresh_until, stale_until: None, deployment: "d".into(), group: None, page, local: false }
+        };
+        // Whole seconds, rounded down: never longer than the routers' own copy is fresh.
+        assert_eq!(edge_keep(&entry(Some(61_999), false, None), 1_000), Some(Keep::For(60)));
+        assert_eq!(edge_keep(&entry(Some(61_999), false, None), 41_000), Some(Keep::For(20)));
+        // Under a second left, run out, or with no time of its own: nothing.
+        for (fresh_until, now) in [(Some(1_900), 1_000), (Some(1_000), 5_000), (None, 1_000)] {
+            assert_eq!(edge_keep(&entry(fresh_until, false, None), now), None);
+        }
+        // A page is the routers' to revalidate; a tagged answer is purged by tag here only.
+        assert_eq!(edge_keep(&entry(Some(61_000), true, None), 1_000), None);
+        for name in ["vercel-cache-tag", "netlify-cache-tag", "cache-tag", "forkrail-cache-tag"] {
+            assert_eq!(edge_keep(&entry(Some(61_000), false, Some((name, "posts"))), 1_000), None, "{name}");
+        }
+    }
 
     /// What the cache adds to a request, on this machine:
     /// `cargo test --release -p forkrail-router cost_per_request -- --ignored --nocapture`.

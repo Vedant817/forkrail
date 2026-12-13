@@ -107,6 +107,8 @@ Resources:
       VisibilityTimeout: 540
       MessageRetentionPeriod: 172800
       SqsManagedSseEnabled: true
+      # A webhook's retry comes back up to twice (when SQS's 15-minute delay ends, and when it's
+      # due, hidden in between: deploy/notify handleDelivery), so this stays above 2.
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt DeadLetters.Arn
         maxReceiveCount: 5

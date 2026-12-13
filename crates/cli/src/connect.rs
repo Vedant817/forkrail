@@ -58,7 +58,6 @@ use crate::state::{self, DeploymentRecord, EnvTarget, GitCommit, GitLink, HookRe
 use crate::lambda;
 use crate::storage;
 use crate::vercel;
-use forkrail_common::routes::Routes;
 
 /// A repository's files at one commit, zipped by GitHub, at most. A build's source may be 1 GB
 /// (source.rs); this is what the control function has room to unpack and zip again.
@@ -1440,8 +1439,7 @@ pub async fn branch_deleted(ctx: &Ctx, project_name: &str, repo_id: u64, branch:
     }
     // The host goes even where what it pointed at stays (a preview that was promoted).
     let mut had_host = false;
-    ctx.store
-        .update::<Routes, _>(state::ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             had_host = routes.lookup(&host).is_some_and(|(_, d)| d.project == project_name);
             if had_host {

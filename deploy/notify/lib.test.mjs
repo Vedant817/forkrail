@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
 
-import { GIVE_UP_AFTER_MS, allows, email, fromHeader, isPublicAddress, message, nextTry, recipients, sign, urlProblem, wants } from './lib.mjs'
+import { GIVE_UP_AFTER_MS, MAX_DELAY_S, MAX_HOLD_S, allows, email, fromHeader, holdFor, isPublicAddress, message, nextTry, recipients, sign, urlProblem, wants } from './lib.mjs'
 
 const failed = {
   id: 'evt_1',
@@ -54,6 +54,39 @@ test('failed deliveries are tried again with backoff for a day', () => {
   }
   assert.ok(tries >= 6 && tries <= 9, `${tries} tries`)
   assert.equal(nextTry(3, created, created + GIVE_UP_AFTER_MS), null)
+})
+
+test('a delivery back before it is due is held, not sent again', () => {
+  const now = 1_800_000_000_000
+  assert.equal(holdFor(undefined, now), 0)
+  assert.equal(holdFor(now, now), 0)
+  assert.equal(holdFor(now + 4_000, now), 0)
+  assert.equal(holdFor(now + 3600_000, now), 3600)
+  assert.equal(holdFor(now + 13 * 3600_000, now), MAX_HOLD_S)
+  assert.ok(MAX_HOLD_S <= 12 * 3600)
+})
+
+// Lambda stops a chain of about 16 invocations, each started by a message the function sent to
+// its own queue (2026-12-05: 15-minute hops for a webhook that kept failing reached it in 3.5 h).
+// Now a delivery that always fails sends one message a try, and each comes back at most twice
+// (once when SQS's delay ends, once when it's due): under the queue's maxReceiveCount of 5.
+test('a webhook that always fails stays well inside Lambda\'s loop limit', () => {
+  const created = 1_800_000_000_000
+  let now = created
+  let attempt = 1
+  let sent = 0
+  let due
+  while ((due = nextTry(attempt, created, now)) != null) {
+    sent++
+    attempt++
+    let back = now + Math.min(MAX_DELAY_S, Math.ceil((due - now) / 1000)) * 1000
+    let receives = 1
+    for (let hold; (hold = holdFor(due, back)) > 0; receives++) back += hold * 1000
+    assert.ok(receives <= 2, `try ${attempt} came back ${receives} times`)
+    now = back
+  }
+  assert.ok(sent <= 10, `${sent} messages in one chain`)
+  assert.ok(now - created <= GIVE_UP_AFTER_MS + 60_000)
 })
 
 test('webhooks reach public addresses only', () => {

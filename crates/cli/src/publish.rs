@@ -549,9 +549,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             versions.extend(replicas.iter().map(|(region, version)| (region.clone(), version.clone())));
             warm::versions(ctx, function, &versions, concurrent).await;
         }
-        let routes = ctx
-            .store
-            .update::<Routes, _>(ROUTES_KEY, |routes| {
+        let routes = crate::edge::update_routes(ctx, |routes| {
                 let mut routes = routes.unwrap_or_default();
                 routes.deployments.insert(id.clone(), entry.clone());
                 crate::skew::default_after_build(&mut routes, project, build.skew_protection);

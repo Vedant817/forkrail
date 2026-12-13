@@ -451,8 +451,7 @@ pub async fn replicate(ctx: &Ctx, id: &str, region: &str) -> Result<Option<Strin
         )
         .await?;
     let (region_owned, version_owned) = (region.to_owned(), version.clone());
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             // Removed meanwhile: the version stays unused, as a failed deploy's would.
             if let Some(d) = routes.deployments.get_mut(id) {
@@ -605,8 +604,7 @@ pub async fn remove(ctx: &Ctx, region: &str) -> Result<()> {
         .await?;
     let picked: BTreeSet<String> = crate::project::all(ctx).await?.into_iter().filter(|p| p.regions.iter().any(|r| r == region)).map(|p| p.name).collect();
     let mut removed = 0;
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             removed = 0;
             for d in routes.deployments.values_mut().filter(|d| !picked.contains(&d.project)) {

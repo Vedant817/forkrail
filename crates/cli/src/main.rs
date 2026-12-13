@@ -24,6 +24,7 @@ use forkrail_common::install::Install;
 use forkrail_common::routes::Routes;
 use forkrail_cli::build::{self, Build};
 use forkrail_cli::deploy::{self, Ctx, DeployArgs, PreviewEnv, Redeploy, log, project_record};
+use forkrail_cli::progress::Progress;
 use forkrail_cli::project::Change;
 use forkrail_cli::publish::{self, Destination, Files};
 use forkrail_cli::secrets::Secrets;
@@ -31,7 +32,13 @@ use forkrail_cli::state::{self, DeploymentRecord, EnvNames, EnvTarget, LegacyEnv
 use forkrail_cli::{api, buildlog, config, connect, domains, env as env_vars, git, github, install, login, observe, package, project, regions, remote, report, storage};
 
 #[derive(Parser)]
-#[command(name = "forkrail", version, about = "Deploy Vercel-style apps to your own AWS account")]
+#[command(
+    name = "forkrail",
+    version,
+    about = "Deploy Vercel-style apps to your own AWS account",
+    override_usage = "forkrail [OPTIONS] [DIR]\n       forkrail [OPTIONS] <COMMAND>",
+    after_help = "With no command, forkrail deploys, as vercel does: `forkrail` deploys a preview of this folder, `forkrail DIR` one of DIR, and `forkrail --prod` or `forkrail DIR --prod` production. A folder named like a command is deployed as `forkrail ./NAME`. `forkrail deploy --help` lists deploy's options."
+)]
 struct Cli {
     /// AWS profile; defaults to AWS_PROFILE, then the one `forkrail link` saved, then the AWS SDK's
     /// default credentials.
@@ -45,6 +52,12 @@ struct Cli {
     /// administrator's way. --profile and FORKRAIL_AWS=1 do the same.
     #[arg(long, global = true)]
     aws: bool,
+    /// Answer in JSON on stdout, for scripts and coding agents: one document, and on failure
+    /// `{"status": "error", "reason", "message", ...}` with exit code 1. Through a login
+    /// (`forkrail login`), for whoami, ls, inspect, deploy, redeploy, promote, rollback, cancel,
+    /// env ls and logs; and for agent init.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -55,7 +68,8 @@ enum Command {
     /// approve it, signed in with GitHub. From then on deploy, ls, inspect, logs, promote, rollback,
     /// redeploy and cancel go through the dashboard as you, and need no AWS credentials.
     Login {
-        /// The dashboard, `https://dashboard.example.com`; the one last signed in to if not given.
+        /// The dashboard, `https://dashboard.example.com`; the one last signed in to if not given,
+        /// else Forkrail Cloud's.
         url: Option<String>,
         /// Only print the address to open (on another machine, say).
         #[arg(long)]
@@ -63,6 +77,15 @@ enum Command {
     },
     /// Sign this terminal out.
     Logout,
+    /// Serve coding agents (Claude Code, Codex, Cursor, …) over MCP on stdin and stdout: deploy,
+    /// build and runtime logs, rollback, env vars and domains, as whoever is signed in here.
+    /// Agents start it themselves: `claude mcp add forkrail -- forkrail mcp`.
+    Mcp,
+    /// Set a project up for coding agents.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
     /// Install forkrail in an AWS account, from nothing: checks the account first, changes nothing
     /// until they pass, and continues where it stopped when run again. An account holds one
     /// install; one already there is finished or left alone, never installed twice.
@@ -100,7 +123,8 @@ enum Command {
     Whoami,
     /// Deploy DIR: a preview, or production with --prod. The source is uploaded and built in the
     /// install's builder, signed in (`forkrail login`) or with AWS credentials; --local builds on
-    /// this machine (AWS credentials only).
+    /// this machine (AWS credentials only). It's what forkrail does with no command: `forkrail`,
+    /// `forkrail DIR`, `forkrail --prod`.
     Deploy {
         #[arg(default_value = ".")]
         dir: PathBuf,
@@ -153,6 +177,16 @@ enum Command {
         /// --bootstrap imply it.
         #[arg(long)]
         local: bool,
+        /// Print the whole build log here as it's written: the install's and the framework's
+        /// output too. Without it the terminal shows the build's steps and their times, and the
+        /// end of the log if the build fails; the whole log is in the dashboard and
+        /// `forkrail inspect ID --logs`. A build on this machine (--local) always prints it.
+        #[arg(long, alias = "verbose")]
+        logs: bool,
+        /// Start the build and answer its id without waiting for it to end: `forkrail inspect ID
+        /// --wait SECONDS` waits for it later. Through a login.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Stop a deployment building in the install's builder.
     Cancel { id: String },
@@ -275,7 +309,7 @@ enum Command {
         skew_allowed_domains: Option<Vec<String>>,
         /// Environments the routers keep ready per region for its production deployment, so a
         /// request after a quiet spell doesn't wait for a cold start: 0 keeps none, `auto` as many
-        /// as it had in use at once at its busiest in the last day (at least 1), `default` is 1.
+        /// as it had in use at once at its busiest in the last day (at least 1), `default` is off (0).
         /// Applies within seconds, without a redeploy.
         #[arg(long, value_name = "N|auto|default", value_parser = parse_setting::<forkrail_common::routes::KeepWarm>)]
         keep_warm: Option<Setting<forkrail_common::routes::KeepWarm>>,
@@ -308,6 +342,9 @@ enum Command {
         /// When it's built again: without the project's build cache.
         #[arg(long)]
         no_cache: bool,
+        /// When it's built again: print the whole build log here, as deploy's --logs.
+        #[arg(long, alias = "verbose")]
+        logs: bool,
     },
     /// Point production back at the previous production deployment, or at --to.
     Rollback {
@@ -328,6 +365,9 @@ enum Command {
         /// Its build log instead, once it has ended.
         #[arg(long)]
         logs: bool,
+        /// With --json: wait up to SECONDS for a build to end first.
+        #[arg(long, value_name = "SECONDS", requires = "json")]
+        wait: Option<u64>,
     },
     /// Show or set the dashboard's address. Builds send their log lines there as they run, so
     /// the dashboard shows them live; FORKRAIL_DASHBOARD_URL overrides it for one command.
@@ -589,6 +629,21 @@ fn parse_setting<T: std::str::FromStr>(value: &str) -> Result<Setting<T>, String
 fn regions_setting(names: Vec<String>) -> Option<Vec<String>> {
     let names: Vec<String> = names.into_iter().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect();
     (!(names.is_empty() || names.iter().any(|n| n == "default"))).then_some(names)
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Tell the coding agents that work in DIR how it deploys: a section in AGENTS.md (read by
+    /// Codex, Cursor, Copilot and others) naming the project, previews first, the tools and the
+    /// commands; and CLAUDE.md importing AGENTS.md, for Claude Code. Run again, it replaces only
+    /// its own section.
+    Init {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// The project's name; the one AGENTS.md names already, else the folder's.
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1210,38 +1265,65 @@ fn targets(named: &[TargetArg], default: &[EnvTarget]) -> Vec<EnvTarget> {
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run(Cli::parse_from(deploy_by_default(std::env::args_os().collect()))).await {
-        eprintln!("error: {e:#}");
+    let args = deploy_by_default(std::env::args_os().collect(), |path| path.exists());
+    let cli = Cli::parse_from(args);
+    let json = cli.json;
+    if let Err(e) = run(cli).await {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&forkrail_cli::agent::error_value(&e)).unwrap_or_default());
+        } else {
+            eprintln!("error: {e:#}");
+        }
         std::process::exit(1);
     }
 }
 
-/// `forkrail --prod`, as `vercel --prod` is written: one of deploy's flags with no command before
-/// it (after any of the global ones) is deploy's, so `deploy` goes in front of it. Anything else
-/// is clap's to answer: a command, --help, --version, or an error.
-fn deploy_by_default(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+/// Deploy is the command when none is named, as with `vercel`: `forkrail` deploys a preview of
+/// this folder, `forkrail DIR` one of DIR, and `forkrail --prod` or `forkrail DIR --prod`
+/// production. So after any of the global flags, `deploy` goes in front of nothing at all, of
+/// one of deploy's flags, or of a folder: an argument that isn't a command's name and is there
+/// (`is_there`) or is written as a path (`./app`, `../app`, `/srv/app`), so that deploy says a
+/// missing one is missing. A command wins over a folder of its name; `forkrail ./build` deploys
+/// that one. Anything else is clap's to answer: a command, --help, --version, or an error that
+/// suggests the command a typo meant.
+fn deploy_by_default(mut args: Vec<std::ffi::OsString>, is_there: impl Fn(&std::path::Path) -> bool) -> Vec<std::ffi::OsString> {
     let cli = Cli::command();
     let Some(deploy) = cli.find_subcommand("deploy") else { return args };
     // The global flags, and whether each takes a value (`--profile NAME`, not `--aws`).
     let globals: Vec<(&str, bool)> = cli.get_arguments().filter_map(|a| Some((a.get_long()?, a.get_action().takes_values()))).collect();
     let mut i = 1;
-    while let Some(arg) = args.get(i).and_then(|a| a.to_str()) {
-        let Some(flag) = arg.strip_prefix("--") else { break };
-        let name = flag.split_once('=').map_or(flag, |(name, _)| name);
-        match globals.iter().find(|(long, _)| *long == name) {
-            Some((_, takes_value)) => i += if *takes_value && !flag.contains('=') { 2 } else { 1 },
-            None => {
-                if deploy.get_arguments().any(|a| a.get_long() == Some(name)) {
-                    args.insert(i, "deploy".into());
-                }
-                break;
+    let deploys = loop {
+        let Some(arg) = args.get(i) else { break true };
+        let text = arg.to_string_lossy();
+        if let Some(flag) = text.strip_prefix("--") {
+            let name = flag.split_once('=').map_or(flag, |(name, _)| name);
+            let Some((_, takes_value)) = globals.iter().find(|(long, _)| *long == name) else {
+                break deploy.get_arguments().any(|a| a.get_long() == Some(name));
+            };
+            i += if *takes_value && !flag.contains('=') { 2 } else { 1 };
+            // `forkrail --profile` with no name: clap's to say so.
+            if i > args.len() {
+                break false;
             }
+            continue;
         }
+        // clap's own `help` command isn't one of the derived ones.
+        let command = text == "help" || cli.find_subcommand(arg).is_some();
+        let path = text == "." || text == ".." || text.contains(std::path::is_separator);
+        break !text.starts_with('-') && !command && (path || is_there(std::path::Path::new(arg)));
+    };
+    if deploys {
+        args.insert(i, "deploy".into());
     }
     args
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    // A folder deploy refuses (the home folder, say, where `forkrail` alone deploys) is refused
+    // before anything is asked of AWS or the dashboard.
+    if let Command::Deploy { dir, .. } = &cli.command {
+        deploy::project_dir(dir)?;
+    }
     // A build from a request file needs nothing from AWS, not even credentials.
     if let Command::Build { request: Some(request), dir, out, bootstrap, python, no_cache, prebuilt, .. } = cli.command {
         let text = std::fs::read(&request).with_context(|| format!("reading {}", request.display()))?;
@@ -1268,12 +1350,23 @@ async fn run(cli: Cli) -> Result<()> {
             return install::uninstall::uninstall(options).await;
         }
         Command::Logout => return login::logout().await,
+        Command::Mcp => return forkrail_cli::mcp::serve().await,
+        Command::Agent { command: AgentCommand::Init { dir, project } } => return agent_init(dir, project.as_deref(), cli.json),
         _ => {}
     }
     // Signed in, the commands the install's API serves go through it, as that person: nothing
     // here then needs AWS credentials. An administrator's own credentials are used when asked for.
     let direct = cli.aws || cli.profile.is_some() || std::env::var("FORKRAIL_AWS").is_ok_and(|v| !v.is_empty() && v != "0");
     let signed_in = if direct { None } else { login::resolve(|name| std::env::var(name).ok(), login::load()?)? };
+    if cli.json {
+        if direct {
+            bail!("--json is answered through a login (`forkrail login`), not with AWS credentials");
+        }
+        let Some(saved) = &signed_in else {
+            return Err(api::Refused { status: 401, code: Some("sign_in".into()), message: "this terminal isn't signed in: `forkrail login`".into() }.into());
+        };
+        return as_json(&api::Client::new(saved)?, cli.command).await;
+    }
     if let Some(saved) = &signed_in
         && through_api(&cli.command)
     {
@@ -1302,7 +1395,7 @@ async fn run(cli: Cli) -> Result<()> {
     let mut command = cli.command;
     resolve_project_name(&ctx, &mut command).await?;
     match command {
-        Command::Login { .. } | Command::Logout | Command::Install { .. } | Command::Uninstall { .. } => unreachable!("answered before AWS was asked"),
+        Command::Login { .. } | Command::Logout | Command::Mcp | Command::Agent { .. } | Command::Install { .. } | Command::Uninstall { .. } => unreachable!("answered before AWS was asked"),
         Command::Whoami => {
             let Install { account, home_region, bucket, .. } = &ctx.install;
             let with = resolved.profile.as_deref().map_or_else(|| "the default AWS credentials".to_owned(), |p| format!("AWS profile {p}"));
@@ -1317,8 +1410,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Link => link(&ctx, &resolved).await,
         // Built in the builder unless asked for this machine (--local), or given what only a
         // local build uses (--prebuilt, --bootstrap).
-        Command::Deploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, local: false, prebuilt: false, bootstrap: None, .. } => {
-            remote::deploy(&ctx, remote::RemoteDeploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache }).await
+        Command::Deploy { no_wait: true, .. } => bail!("--no-wait goes through a login (`forkrail login`): with AWS credentials a deploy waits for its build"),
+        Command::Deploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, logs, local: false, prebuilt: false, bootstrap: None, .. } => {
+            remote::deploy(&ctx, remote::RemoteDeploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, logs }).await
         }
         Command::Deploy { dir, prod, project, memory, concurrent, bootstrap, python, no_cache, same_source, prebuilt, skip_domain, .. } => {
             let bootstrap = bootstrap.unwrap_or_else(default_bootstrap);
@@ -1382,12 +1476,16 @@ async fn run(cli: Cli) -> Result<()> {
             let preview_env = if allow_preview_env { PreviewEnv::Keep } else { PreviewEnv::Refuse };
             deploy::promote(&ctx, &id, preview_env, None, Via::Cli).await.map(|_| ())
         }
-        Command::Redeploy { id, prod, skip_domain, no_cache } => {
+        Command::Redeploy { id, prod, skip_domain, no_cache, logs } => {
             let actor = git::deployer(&std::env::current_dir()?);
             let target = prod.then_some(Target::Production);
-            match deploy::redeploy_any(&ctx, Redeploy { id, target, skip_domain, actor, via: Via::Cli, no_cache }).await? {
+            match deploy::redeploy_any(&ctx, Redeploy { id: id.clone(), target, skip_domain, actor, via: Via::Cli, no_cache }).await? {
                 deploy::Redeployed::Published(_) => Ok(()),
-                deploy::Redeployed::Building(started) => remote::watch(&ctx, &started).await,
+                deploy::Redeployed::Building(started) => {
+                    let progress = Progress::new(logs);
+                    progress.say(&format!("Redeploying {} from deployment {id}", started.project));
+                    remote::watch(&ctx, &started, &progress, None).await
+                }
             }
         }
         Command::Rollback { project, to } => {
@@ -1399,8 +1497,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Ls { project: None } => list_projects(&ctx).await,
         Command::Ls { project: Some(project) } => list_deployments(&ctx, &project).await,
-        Command::Inspect { id, logs: false } => inspect(&ctx, &id).await,
-        Command::Inspect { id, logs: true } => inspect_logs(&ctx, &id).await,
+        Command::Inspect { id, logs: false, .. } => inspect(&ctx, &id).await,
+        Command::Inspect { id, logs: true, .. } => inspect_logs(&ctx, &id).await,
         Command::Dashboard { url } => dashboard(&ctx, url).await,
         Command::Rm { id: Some(id), .. } => deploy::remove(&ctx, &id).await,
         Command::Rm { project: Some(project), yes, .. } => {
@@ -1431,7 +1529,7 @@ async fn run(cli: Cli) -> Result<()> {
             let root = made.git.root.as_deref().map(|r| format!(" (the folder {r})")).unwrap_or_default();
             log(&format!("{project} is made, and deploys from {}{root}: pushes to {} go to production, other branches to previews", made.git.repo, made.git.production_branch));
             match (made.deployment, made.env_error, made.deploy_error) {
-                (Some(started), _, _) => remote::watch(&ctx, &started).await,
+                (Some(started), _, _) => remote::watch(&ctx, &started, &Progress::new(false), None).await,
                 (None, Some(error), _) => bail!("its env vars weren't saved, so nothing was deployed: {error}"),
                 (None, None, error) => bail!("its first deployment couldn't be started: {}", error.unwrap_or_else(|| "no reason given".to_owned())),
             }
@@ -1458,7 +1556,7 @@ async fn run(cli: Cli) -> Result<()> {
             match connect::pushed(&ctx, &api, push).await? {
                 // The builder's end goes to the install's control function, which publishes it and
                 // sets the commit's status, as for a push.
-                connect::Pushed::Started(started) => remote::watch(&ctx, &started).await,
+                connect::Pushed::Started(started) => remote::watch(&ctx, &started, &Progress::new(false), None).await,
                 connect::Pushed::Skipped(why) => {
                     log(&format!("nothing deployed: {why}"));
                     Ok(())
@@ -1559,8 +1657,17 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
         Command::Deploy { local, prebuilt, .. } if local || prebuilt => {
             bail!("building on this machine isn't served through a login yet. Without --local{} the source is uploaded and built in the install's builder; with the install's AWS credentials, add --aws", if prebuilt { " and --prebuilt" } else { "" })
         }
-        Command::Deploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, .. } => {
-            api::deploy(client, remote::RemoteDeploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache }).await
+        Command::Deploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, logs, no_wait: false, .. } => {
+            api::deploy(client, remote::RemoteDeploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, logs }).await
+        }
+        Command::Deploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, logs, no_wait: true, .. } => {
+            let progress = Progress::new(false);
+            let begun = api::begin_deploy(client, remote::RemoteDeploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, logs }, &progress).await?;
+            let id = &begun.started.id;
+            log(&format!("deployment {id} is building{}", begun.started.dashboard.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
+            log(&format!("`forkrail inspect {id}` shows how it stands"));
+            println!("{id}");
+            Ok(())
         }
         Command::Cancel { id } => api::cancel(client, &id).await,
         Command::Rm { id: Some(id), .. } => api::remove(client, &id).await,
@@ -1569,7 +1676,7 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
             api::delete_project(client, &project).await
         }
         Command::Promote { id, allow_preview_env } => api::promote(client, &id, allow_preview_env).await,
-        Command::Redeploy { id, prod, skip_domain, no_cache } => api::redeploy(client, &id, prod, skip_domain, no_cache).await,
+        Command::Redeploy { id, prod, skip_domain, no_cache, logs } => api::redeploy(client, &id, prod, skip_domain, no_cache, logs).await,
         Command::Rollback { project, to } => {
             let project = match project {
                 Some(p) => p,
@@ -1578,8 +1685,8 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
             api::rollback(client, &project, to.as_deref()).await
         }
         Command::Ls { project } => api::ls(client, project.as_deref()).await,
-        Command::Inspect { id, logs: false } => api::inspect(client, &id).await,
-        Command::Inspect { id, logs: true } => api::inspect_logs(client, &id).await,
+        Command::Inspect { id, logs: false, .. } => api::inspect(client, &id).await,
+        Command::Inspect { id, logs: true, .. } => api::inspect_logs(client, &id).await,
         Command::Logs { project, since, until, status, path, host, limit, follow, request, app, search, level } => {
             let args = observe::LogsArgs { project, since, until, status, path, host, limit, follow, request, app, search, level };
             observe::logs(&observe::Source::Api(client), args).await
@@ -1623,6 +1730,75 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
         }
         _ => unreachable!("only commands `through_api` names come here"),
     }
+}
+
+/// `--json`: a command of someone signed in, answered as one JSON document on stdout (agent.rs).
+/// A deploy that failed or was canceled ends with exit code 1, its answer printed all the same.
+/// `forkrail agent init`: needs no login, and changes only files in DIR.
+fn agent_init(dir: &std::path::Path, project: Option<&str>, json: bool) -> Result<()> {
+    let done = forkrail_cli::agents_md::init(dir, project)?;
+    if json {
+        let mut answer = serde_json::to_value(&done)?;
+        answer["status"] = "ok".into();
+        println!("{}", serde_json::to_string_pretty(&answer)?);
+        return Ok(());
+    }
+    for file in &done.files {
+        let name = file.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let change = match file.change {
+            "created" => "Created",
+            "updated" => "Updated",
+            _ => "Unchanged",
+        };
+        match name.as_ref() {
+            "CLAUDE.md" => println!("{change} CLAUDE.md: it imports AGENTS.md, so Claude Code reads it too"),
+            _ => println!("{change} {name}: agents deploy {} as a preview unless asked for production", done.project),
+        }
+    }
+    println!("Coding agents deploy through `forkrail mcp`: `claude mcp add forkrail -- forkrail mcp`, `codex mcp add forkrail -- forkrail mcp`");
+    Ok(())
+}
+
+async fn as_json(client: &api::Client, command: Command) -> Result<()> {
+    use forkrail_cli::agent::{self, DeployRequest, LogsQuery};
+    agent::for_cli();
+    let step = |text: &str| eprintln!("  {text}");
+    let all = std::time::Duration::from_secs(agent::MAX_WAIT_S);
+    let answer = match command {
+        Command::Whoami => agent::whoami(client).await?,
+        Command::Ls { project: None } => agent::projects(client).await?,
+        Command::Ls { project: Some(project) } => agent::deployments(client, &project, 10_000).await?,
+        Command::Inspect { id, logs: true, .. } => agent::build_log(client, &id, 2000, false).await?,
+        Command::Inspect { id, wait: Some(s), .. } => agent::wait_for(client, &id, std::time::Duration::from_secs(s), &step).await?,
+        Command::Inspect { id, .. } => agent::deployment(client, &id).await?,
+        Command::Deploy { local, prebuilt, .. } if local || prebuilt => bail!("building on this machine isn't served through a login: without --local the source is built in the install's builder"),
+        Command::Deploy { dir, prod, project, memory, concurrent, same_source, skip_domain, no_cache, no_wait, .. } => {
+            let req = DeployRequest { dir, project, production: prod, skip_domain, no_cache, memory, concurrent, same_source };
+            agent::deploy(client, req, if no_wait { std::time::Duration::ZERO } else { all }, &step).await?
+        }
+        Command::Redeploy { id, prod, skip_domain, no_cache, .. } => agent::redeploy(client, &id, prod, skip_domain, no_cache, all, &step).await?,
+        Command::Promote { id, allow_preview_env } => agent::promote(client, &id, allow_preview_env).await?,
+        Command::Rollback { project, to } => {
+            let project = match project {
+                Some(p) => p,
+                None => deploy::project_from_dir(&std::env::current_dir()?)?,
+            };
+            agent::rollback(client, &project, to.as_deref()).await?
+        }
+        Command::Cancel { id } => agent::cancel(client, &id).await?,
+        Command::Env { command: EnvCommand::Ls { project, git_branch: None } } => agent::env_list(client, &project).await?,
+        Command::Logs { follow: true, .. } => bail!("--follow doesn't end, so it has no one answer: leave it out of --json"),
+        Command::Logs { project, since, until, status, path, host, limit, request, app, search, level, .. } => {
+            let query = LogsQuery { project, since: Some(since), until, status, path, host, limit: Some(limit), output: app, search, level, request };
+            agent::runtime_logs(client, query).await?
+        }
+        _ => bail!("--json isn't answered for this command yet: whoami, ls, inspect, deploy, redeploy, promote, rollback, cancel, env ls and logs are"),
+    };
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    if matches!(answer.get("status").and_then(serde_json::Value::as_str), Some("error" | "canceled")) {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// A project named by what it was renamed to means that project: these commands act on its id
@@ -2134,7 +2310,7 @@ mod tests {
 
     #[test]
     fn deploys_flags_alone_deploy() {
-        let args = |line: &str| deploy_by_default(line.split(' ').map(Into::into).collect());
+        let args = |line: &str| deploy_by_default(line.split(' ').map(Into::into).collect(), |_| false);
         let parsed = |line: &str| Cli::try_parse_from(args(line)).map(|c| c.command);
         assert!(matches!(parsed("forkrail --prod"), Ok(Command::Deploy { prod: true, .. })));
         assert!(matches!(parsed("forkrail --prod app"), Ok(Command::Deploy { prod: true, ref dir, .. }) if dir.as_os_str() == "app"));
@@ -2144,10 +2320,56 @@ mod tests {
         assert!(cli.aws && cli.profile.as_deref() == Some("work") && cli.region.as_deref() == Some("eu-central-1"));
         assert!(matches!(cli.command, Command::Deploy { prod: true, .. }));
         // Commands, help, version and flags deploy doesn't have are left as they were.
-        for line in ["forkrail deploy --prod", "forkrail ls", "forkrail --help", "forkrail --version", "forkrail --profile work ls", "forkrail --frobnicate", "forkrail"] {
+        for line in ["forkrail deploy --prod", "forkrail ls", "forkrail --help", "forkrail --version", "forkrail --profile work ls", "forkrail --frobnicate"] {
             assert_eq!(args(line), line.split(' ').map(std::ffi::OsString::from).collect::<Vec<_>>(), "{line}");
         }
         assert!(matches!(parsed("forkrail --profile work ls"), Ok(Command::Ls { .. })));
+    }
+
+    #[test]
+    fn no_command_deploys_a_folder() {
+        // The folders this test pretends are here.
+        let here = ["app", "build", "README.md", "-x"];
+        let args = |line: &str| deploy_by_default(line.split(' ').map(Into::into).collect(), |p| here.iter().any(|h| p == std::path::Path::new(h)));
+        let unchanged = |line: &str| args(line) == line.split(' ').map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let deployed = |line: &str| match Cli::try_parse_from(args(line)).map(|c| c.command) {
+            Ok(Command::Deploy { dir, prod, project, .. }) => Some((dir.to_string_lossy().into_owned(), prod, project)),
+            _ => None,
+        };
+        let preview = |dir: &str| Some((dir.to_owned(), false, None));
+        // `forkrail` alone: a preview of this folder, with or without global flags before.
+        assert_eq!(deployed("forkrail"), preview("."));
+        assert_eq!(deployed("forkrail --aws"), preview("."));
+        let cli = Cli::try_parse_from(args("forkrail --profile work --region eu-central-1")).unwrap();
+        assert!(cli.profile.as_deref() == Some("work") && cli.region.as_deref() == Some("eu-central-1"));
+        assert!(matches!(cli.command, Command::Deploy { prod: false, ref dir, .. } if dir.as_os_str() == "."));
+        // A folder that's there, or written as a path (deploy says if it's missing).
+        assert_eq!(deployed("forkrail ."), preview("."));
+        assert_eq!(deployed("forkrail .."), preview(".."));
+        assert_eq!(deployed("forkrail app"), preview("app"));
+        assert_eq!(deployed("forkrail ./missing"), preview("./missing"));
+        assert_eq!(deployed("forkrail /srv/app"), preview("/srv/app"));
+        assert_eq!(deployed("forkrail README.md"), preview("README.md"));
+        assert_eq!(deployed("forkrail --profile work app"), preview("app"));
+        // Deploy's flags after the folder, or before it.
+        assert_eq!(deployed("forkrail app --prod"), Some(("app".into(), true, None)));
+        assert_eq!(deployed("forkrail --prod app"), Some(("app".into(), true, None)));
+        assert_eq!(deployed("forkrail . --prod --project shop"), Some((".".into(), true, Some("shop".into()))));
+        // A command wins over a folder of its name; `./build` is the folder.
+        assert!(matches!(Cli::try_parse_from(args("forkrail build --out x")).map(|c| c.command), Ok(Command::Build { .. })));
+        assert_eq!(deployed("forkrail ./build"), preview("./build"));
+        // Commands (by name or alias), help and version stay theirs.
+        for line in ["forkrail ls", "forkrail deploy app", "forkrail hooks ls shop", "forkrail help", "forkrail help deploy", "forkrail --help", "forkrail -h", "forkrail --version", "forkrail -V", "forkrail -x"] {
+            assert!(unchanged(line), "{line}");
+        }
+        assert!(matches!(Cli::try_parse_from(args("forkrail hooks ls shop")).map(|c| c.command), Ok(Command::DeployHooks { .. })));
+        // A word that's neither a command nor here is clap's error, which suggests the command.
+        assert!(unchanged("forkrail lss"));
+        let error = Cli::try_parse_from(args("forkrail lss")).err().unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        // A global flag missing its value is clap's to report too.
+        assert!(unchanged("forkrail --profile"));
+        assert!(Cli::try_parse_from(args("forkrail --profile")).is_err());
     }
 
     #[test]

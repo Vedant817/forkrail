@@ -2,6 +2,8 @@
 //! The `forkrail` command (main.rs) is the command line around it, and the install's control
 //! function (crates/control) runs the same code for the dashboard; the builder is to as well.
 
+pub mod agent;
+pub mod agents_md;
 pub mod analytics;
 pub mod aws_signin;
 pub mod backends;
@@ -16,6 +18,7 @@ pub mod connect;
 pub mod deploy;
 pub mod deploy_hooks;
 pub mod dotenv;
+pub mod edge;
 pub mod domains;
 pub mod env;
 pub mod events;
@@ -29,10 +32,13 @@ pub mod github;
 pub mod hugo;
 pub mod install;
 pub mod lambda;
+pub mod mcp;
 pub mod middleware;
 pub mod login;
 pub mod observe;
+pub mod openfiles;
 pub mod package;
+pub mod progress;
 pub mod project;
 pub mod project_routing;
 pub mod protection;

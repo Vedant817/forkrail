@@ -15,7 +15,9 @@
 //! Priced as the usage page prices them (web `src/server/storage.ts`, `costs.ts`), at list price,
 //! month to date. The dashboard's table is its project's; the rest is the install's (`""`).
 //! What has a monthly price and doesn't grow with use (machines, addresses, the accelerator's
-//! hours, keys, alarms) isn't here, as it isn't in any budget.
+//! hours, keys, alarms) isn't here, as it isn't in any budget; unless the install has an AWS
+//! account to itself and asks for all of its bill to count (`account.rs`), which also adds
+//! what CloudFront's own totals show over the routers' counts.
 
 use std::collections::BTreeMap;
 
@@ -42,6 +44,13 @@ pub const IMAGES: &str = "images";
 pub const STATE_TABLE: &str = "state_table";
 pub const DASHBOARD_TABLE: &str = "dashboard_table";
 pub const FUNCTIONS: &str = "functions";
+/// What CloudFront's own totals show over the ledger's counts (`account.rs`).
+pub const EDGE: &str = "edge";
+/// The start of a part that's a class of the account's bill over what was counted of it
+/// (`account.rs`: `bill_machines`, `bill_tax`, `bill_other`, ...), and the one that stands for
+/// them all in a month with no bill yet.
+pub const BILL_PREFIX: &str = "bill_";
+pub const BILL_PACE: &str = "bill_pace";
 
 pub fn whose(part: &str) -> &'static str {
     if part == DASHBOARD_TABLE { DASHBOARD_PROJECT } else { "" }

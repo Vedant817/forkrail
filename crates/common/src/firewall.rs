@@ -1014,6 +1014,78 @@ impl Firewall {
         first.is_some_and(|i| matches!(self.ips.entries[i].2, IpAction::Deny | IpAction::Challenge))
     }
 
+    /// Whether another visitor asking for the same URL as `req` (with a GET or a HEAD) could get
+    /// a different answer from this configuration than `req`'s visitor does. A cache in front of
+    /// the routers gives the next visitor a kept answer without asking a router, so it may keep
+    /// one only where this says no (`edge_cache.rs` in the router). The URL is the host, the path
+    /// and the query; everything else a condition reads is about who asks.
+    ///
+    /// - An IP block that denies or challenges on this host: yes, whatever is asked for.
+    /// - A deny or a challenge that lasts (`actionDuration`): yes, whatever is asked for. The
+    ///   visitor it catches is held off everything of the project.
+    /// - A challenge: yes where its conditions about the URL hold (who solved it is about the
+    ///   visitor).
+    /// - A deny or a redirect: yes where it has a condition about the visitor and its conditions
+    ///   about the URL hold. One that reads the URL alone treats every visitor alike: it answers
+    ///   this request itself, or nobody's.
+    /// - Any of those after a bypass only some visitors get (an IP bypass on this host, a bypass
+    ///   rule with a condition about the visitor): yes where its conditions about the URL hold.
+    /// - A rate limit and a log: no. A limit counts what reaches the routers, and an answer
+    ///   given from a kept copy never does.
+    pub fn tells_visitors_apart(&self, req: &Request) -> bool {
+        let on_host = |which: fn(IpAction) -> bool| self.ips.entries.iter().any(|(_, scope, action)| which(*action) && scope.covers(req.host));
+        if on_host(|a| matches!(a, IpAction::Deny | IpAction::Challenge)) {
+            return true;
+        }
+        if !self.enabled {
+            return false;
+        }
+        if self.rules.iter().any(|rule| matches!(rule.then, Then::Deny(Some(_)) | Then::Challenge(Some(_)))) {
+            return true;
+        }
+        let facts = Facts::default();
+        // Whether some visitors skip the rules from here on while others don't.
+        let mut some_skip = on_host(|a| matches!(a, IpAction::Bypass));
+        for rule in &self.rules {
+            // Of the groups this URL can reach: whether one holds for every visitor, and whether
+            // one holds for some only.
+            let (mut everyone, mut some) = (false, false);
+            for group in &rule.groups {
+                let mut by_visitor = false;
+                let reached = group.iter().all(|test| match test.for_all(req, &facts) {
+                    ForAll::Holds => true,
+                    ForAll::Fails => false,
+                    ForAll::ByVisitor => {
+                        by_visitor = true;
+                        true
+                    }
+                });
+                if reached {
+                    everyone |= !by_visitor;
+                    some |= by_visitor;
+                }
+            }
+            if !everyone && !some {
+                continue;
+            }
+            match &rule.then {
+                Then::Log | Then::RateLimit(_) => {}
+                // Everyone skips what follows: nothing after it tells anyone apart.
+                Then::Bypass if everyone => return false,
+                Then::Bypass => some_skip = true,
+                Then::Challenge(_) => return true,
+                Then::Deny(_) | Then::Redirect(..) => {
+                    if some || some_skip {
+                        return true;
+                    }
+                    // Every visitor is answered here, this one too.
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
     /// Judge `req`, counting it for rate limits in `limiter`.
     pub fn check(&self, req: &Request, limiter: &dyn Limiter) -> Verdict {
         let facts = Facts::default();
@@ -1088,9 +1160,47 @@ impl Firewall {
     }
 }
 
+impl Field {
+    /// Whether every visitor asking for the same URL has the same value of it: the host, the
+    /// path and the query, which a cache in front of the routers keeps its copies apart by (and
+    /// what follows from the host alone). Everything else is about who asks, or how: the
+    /// address and where it is, the browser, a header, a cookie.
+    fn of_the_url(&self) -> bool {
+        matches!(self, Field::Host | Field::Path | Field::RawPath | Field::TargetPath | Field::Query(_) | Field::Scheme | Field::Environment | Field::RateLimitApiId)
+    }
+}
+
+/// What a condition comes to for every visitor asking for one URL ([`Firewall::tells_visitors_apart`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForAll {
+    Holds,
+    Fails,
+    /// It holds for some visitors and not for others.
+    ByVisitor,
+}
+
 impl Test {
     fn matches(&self, req: &Request, facts: &Facts) -> bool {
         self.matched(req, facts) != self.neg
+    }
+
+    /// What it comes to for every visitor asking for `req`'s URL with a GET or a HEAD, the two
+    /// a cache answers from a copy (so a condition about the method that takes both alike is one
+    /// about the URL, and `method eq POST` never holds).
+    fn for_all(&self, req: &Request, facts: &Facts) -> ForAll {
+        let known = match &self.field {
+            field if field.of_the_url() => Some(self.matches(req, facts)),
+            Field::Method => {
+                let says = |method: &str| self.check.text(method) != self.neg;
+                (says("GET") == says("HEAD")).then(|| says("GET"))
+            }
+            _ => None,
+        };
+        match known {
+            Some(true) => ForAll::Holds,
+            Some(false) => ForAll::Fails,
+            None => ForAll::ByVisitor,
+        }
     }
 
     fn matched(&self, req: &Request, facts: &Facts) -> bool {

@@ -26,9 +26,7 @@ pub async fn get(ctx: &Ctx, project: &str) -> Result<bool> {
 
 /// Switch it on or off; the project must exist.
 pub async fn set(ctx: &Ctx, project: &str, enabled: bool) -> Result<bool> {
-    let routes = ctx
-        .store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    let routes = crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             routes.projects.entry(project.to_owned()).or_default().analytics = Some(WebAnalytics { enabled });
             routes.validate().map_err(anyhow::Error::msg)?;

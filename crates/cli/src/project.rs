@@ -337,8 +337,7 @@ pub async fn update(ctx: &Ctx, project: &str, change: &Change, create: bool) -> 
 /// take the new number. How many changed.
 async fn follow_max_inflight(ctx: &Ctx, project: &str, max_inflight: Option<u32>) -> Result<usize> {
     let mut changed = 0;
-    ctx.store
-        .update::<Routes, _>(ROUTES_KEY, |routes| {
+    crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
             changed = routes.deployments.values_mut().filter(|d| d.project == project).map(|d| d.follow_max_inflight(max_inflight)).filter(|&c| c).count();
             routes.validate().map_err(anyhow::Error::msg)?;
@@ -516,6 +515,8 @@ async fn remove_everything(
 ) -> Result<()> {
     let wanted: BTreeSet<String> = ids.iter().cloned().collect();
     let mut dropped = (0, Vec::new());
+    // The table's own change, not `edge::update_routes`: every copy of the project's is dropped
+    // just below, by its one tag.
     ctx.store
         .update::<Routes, _>(ROUTES_KEY, |routes| {
             let mut routes = routes.unwrap_or_default();
@@ -525,6 +526,9 @@ async fn remove_everything(
         })
         .await?;
     (out.hosts, out.domains) = dropped;
+    // With CloudFront in front, what it stored of the project's answers goes too (edge.rs): its
+    // hosts answer nothing now, and a new project may take the name.
+    crate::edge::drop_projects(ctx, &[project.to_owned()].into()).await?;
     out.schedules = schedules::delete_group(ctx, project).await?;
     out.env_vars = Secrets::new(ctx).delete_project(project).await?;
     let function = function_name(project);

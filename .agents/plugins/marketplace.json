@@ -1,0 +1,20 @@
+{
+  "name": "forkrail",
+  "interface": {
+    "displayName": "Forkrail"
+  },
+  "plugins": [
+    {
+      "name": "forkrail",
+      "source": {
+        "source": "local",
+        "path": "./plugins/forkrail"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Coding"
+    }
+  ]
+}

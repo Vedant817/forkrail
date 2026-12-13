@@ -104,10 +104,12 @@ Or deploy from a terminal:
 forkrail login https://dashboard.example.com   # once: sign in with GitHub
 
 cd my-app
-forkrail deploy             # a preview:  https://my-app-1a2b3c4d.example.com
-forkrail deploy --prod      # production: https://my-app.example.com
+forkrail                    # a preview:  https://my-app-1a2b3c4d.example.com
+forkrail --prod             # production: https://my-app.example.com
 forkrail rollback my-app    # back to the previous production deployment
 ```
+
+As with `vercel`, no command means deploy: `forkrail` is `forkrail deploy`, and `forkrail ~/code/other-app` deploys that folder.
 
 [docs/deploying.md](docs/deploying.md) covers domains, environment variables, logs, cron jobs, the firewall and spend limits.
 

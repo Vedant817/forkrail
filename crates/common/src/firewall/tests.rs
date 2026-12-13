@@ -62,8 +62,17 @@ impl Req {
     }
 
     fn judge_in(&self, fw: &Firewall, limiter: &dyn Limiter) -> Verdict {
+        fw.check(&self.request(), limiter)
+    }
+
+    /// Whether `fw` could answer another visitor of this URL differently.
+    fn apart(&self, fw: &Firewall) -> bool {
+        fw.tells_visitors_apart(&self.request())
+    }
+
+    fn request(&self) -> Request<'_> {
         let ip: IpAddr = self.ip.parse().unwrap();
-        fw.check(&Request {
+        Request {
             method: self.method,
             host: self.host,
             raw_path: self.path,
@@ -83,7 +92,7 @@ impl Req {
             ja4: self.ja4,
             rate_limit_api: self.api.map(|(id, key)| ApiCheck { id, key }),
             challenge_passed: self.passed,
-        }, limiter)
+        }
     }
 }
 
@@ -696,4 +705,80 @@ fn a_challenge_answers_until_solved_then_the_rules_after_it_run() {
     assert_eq!(Req::default().judge_in(&fw, &counts).decision, Decision::Allow);
     assert_eq!(Req::default().judge_in(&fw, &counts).decision.name(), "challenge");
     assert_eq!(Req { passed: true, ..Req::default() }.judge_in(&fw, &counts).decision, Decision::Allow);
+}
+
+/// `Firewall::tells_visitors_apart`: what a cache in front of the routers asks before it keeps
+/// an answer for the next visitor of the same URL.
+#[test]
+fn only_a_rule_about_the_visitor_tells_visitors_of_one_url_apart() {
+    let fw = |rules: serde_json::Value, ips: serde_json::Value| Firewall::new(&config(json!({"rules": rules, "ips": ips}))).unwrap();
+    let under = |p: &str| json!({"type": "path", "op": "pre", "value": p});
+    let country = || json!({"type": "geo_country", "op": "eq", "value": "KP"});
+    let both = |name: &str, a: serde_json::Value, b: serde_json::Value, mitigate: serde_json::Value| json!({"id": name, "name": name, "conditionGroup": [{"conditions": [a, b]}], "action": {"mitigate": mitigate}});
+    let deny = || json!({"action": "deny"});
+    let at = |p: &'static str| Req { path: p, ..Req::default() };
+    let none = || json!([]);
+
+    // Nothing at all, and rules that never change an answer or only count: a log, a rate limit
+    // (one that holds its client off for a while too).
+    assert!(!at("/").apart(&fw(none(), none())));
+    let quiet = fw(
+        json!([rule("log", country(), json!({"action": "log"})), limited("/", json!({"algo": "fixed_window", "window": 60, "limit": 1, "keys": ["ip"]}), Some("5m"))]),
+        json!([{"hostname": "*", "ip": "198.51.100.0/24", "action": "log"}]),
+    );
+    assert!(!at("/api/x").apart(&quiet));
+
+    // A deny that reads the URL alone (the secret-probing paths): every visitor alike, on the
+    // path it names and off it. By its query too.
+    let paths = fw(json!([rule("env", json!({"type": "path", "op": "suf", "value": "/.env"}), deny()), rule("debug", json!({"type": "query", "key": "debug", "op": "ex"}), deny())]), none());
+    assert!(!at("/app/.env").apart(&paths) && !at("/index.html").apart(&paths));
+    assert!(!Req { query: Some("debug=1"), ..at("/") }.apart(&paths));
+
+    // A deny about the visitor: everywhere when it names no path, and under its path when it
+    // does. The same for a redirect, and for a condition that is negated.
+    let by_country = fw(json!([rule("geo", country(), deny())]), none());
+    assert!(at("/").apart(&by_country) && at("/assets/app.js").apart(&by_country));
+    let admin = fw(json!([both("admin", under("/admin"), json!({"type": "ip_address", "op": "eq", "value": "192.0.2.10", "neg": true}), deny())]), none());
+    assert!(at("/admin/users").apart(&admin));
+    assert!(!at("/assets/app.js").apart(&admin));
+    let moved = fw(json!([both("old", under("/old"), json!({"type": "user_agent", "op": "sub", "value": "bot"}), json!({"action": "redirect", "redirect": {"location": "/new", "permanent": false}}))]), none());
+    assert!(at("/old/page").apart(&moved) && !at("/page").apart(&moved));
+    // One group about the URL and one about the visitor: either may be the one that holds.
+    let either = fw(json!([{"id": "g", "name": "g", "conditionGroup": [{"conditions": [under("/private")]}, {"conditions": [country()]}], "action": {"mitigate": deny()}}]), none());
+    assert!(at("/").apart(&either) && at("/private/x").apart(&either));
+
+    // A challenge: who solved it is about the visitor, so wherever it reaches.
+    let challenge = fw(json!([rule("ch", under("/checkout"), json!({"action": "challenge"}))]), none());
+    assert!(at("/checkout/pay").apart(&challenge) && !at("/").apart(&challenge));
+
+    // A deny or a challenge that lasts holds its visitor off everything.
+    let lasting = fw(json!([rule("probe", under("/wp-login.php"), json!({"action": "deny", "actionDuration": "1h"}))]), none());
+    assert!(at("/assets/app.js").apart(&lasting));
+
+    // An IP block, on the hosts it names; a disabled firewall keeps its IP blocks and nothing else.
+    let blocked = fw(json!([]), json!([{"hostname": "shop.example.com", "ip": "198.51.100.0/24", "action": "deny"}]));
+    assert!(Req { host: "shop.example.com", ..Req::default() }.apart(&blocked));
+    assert!(!Req::default().apart(&blocked));
+    let mut off = config(json!({"rules": [rule("geo", country(), deny())], "ips": [{"hostname": "*", "ip": "198.51.100.9", "action": "challenge"}]}));
+    off.firewall_enabled = false;
+    assert!(at("/").apart(&Firewall::new(&off).unwrap()));
+    off.ips.clear();
+    assert!(!at("/").apart(&Firewall::new(&off).unwrap()));
+
+    // A bypass only some visitors get makes a deny by path one they alone escape. One everyone
+    // gets ends the rules for everyone.
+    let office = |action: &str| fw(json!([rule("admin", under("/admin"), deny())]), json!([{"hostname": "*", "ip": "192.0.2.10", "action": action}]));
+    assert!(at("/admin/users").apart(&office("bypass")) && !at("/").apart(&office("bypass")));
+    assert!(!at("/admin/users").apart(&office("log")));
+    let trusted = fw(json!([rule("pass", json!({"type": "header", "key": "x-trusted", "op": "ex"}), json!({"action": "bypass"})), rule("admin", under("/admin"), deny())]), none());
+    assert!(at("/admin/users").apart(&trusted) && !at("/").apart(&trusted));
+    let open = fw(json!([rule("pass", under("/public"), json!({"action": "bypass"})), rule("geo", country(), deny())]), none());
+    assert!(!at("/public/a").apart(&open) && at("/a").apart(&open));
+
+    // The method: a GET and a HEAD are answered from the same copy, so a condition that takes
+    // them alike is about the URL, and one that tells them apart is about the visitor.
+    let writes = fw(json!([rule("ro", json!({"type": "method", "op": "inc", "value": ["POST", "PUT", "DELETE"]}), deny())]), none());
+    assert!(!at("/").apart(&writes));
+    let heads = fw(json!([rule("head", json!({"type": "method", "op": "eq", "value": "HEAD"}), deny())]), none());
+    assert!(at("/").apart(&heads));
 }

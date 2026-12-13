@@ -25,6 +25,14 @@
 //!   other functions of its own), written to `state/spend/own.json`: no router sees them, so the
 //!   routers and the dashboard add them to the team's spend from there, and this run's checks
 //!   count them too.
+//! - **CloudFront's own totals** with each full read, for an install with a distribution in front
+//!   of its routers (`FORKRAIL_DISTRIBUTION`): what CloudWatch shows it served over what the
+//!   ledger counted is added to forkrail's own costs (`account.rs`).
+//! - **The whole account's bill** once a day, for an install with an AWS account to itself
+//!   (`FORKRAIL_BILL_ACCOUNT=1`): every line by class against what was counted of it, and the
+//!   bill's surplus added to forkrail's own costs, so machines, keys, tax and any service nothing
+//!   meters count toward the install's budget too (`account.rs`; `state/spend/bill.json` for the
+//!   dashboard).
 //!
 //! Its own state (the last full read) is `state/guard.json`. Invoked by hand with `{"dry_run":
 //! true}` it reads and says what it would do, and does nothing. Run outside Lambda (`cargo run -p
@@ -34,8 +42,11 @@
 //! Settings (environment): `FORKRAIL_STATE_BUCKET`, `FORKRAIL_HOME_REGION`, `FORKRAIL_REGIONS`
 //! (comma-separated, the home region's included), `FORKRAIL_SPEND_QUEUE` (control's),
 //! `FORKRAIL_EVENTS_QUEUE` (the notifier's), `FORKRAIL_ACCELERATOR` (its id; optional),
-//! `FORKRAIL_FULL_EVERY_S` (default 3600).
+//! `FORKRAIL_DISTRIBUTION` (the CloudFront distribution's id; optional), `FORKRAIL_BILL_ACCOUNT`
+//! (`1`: the account is the install's alone, count all of its bill), `FORKRAIL_FULL_EVERY_S`
+//! (default 3600).
 
+mod account;
 mod check;
 mod own;
 
@@ -53,6 +64,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const STATE_KEY: &str = "state/guard.json";
+/// The account's bill held against the count (`account::Bill`), for the dashboard.
+const BILL_KEY: &str = "state/spend/bill.json";
 const LEDGER_PREFIX: &str = "state/spend/";
 /// A ledger older than this, while AWS shows forkrail's functions running, is a router that's
 /// stopped publishing (they write every 5 minutes).
@@ -65,6 +78,8 @@ struct Config {
     spend_queue: Option<String>,
     events_queue: Option<String>,
     accelerator: Option<String>,
+    distribution: Option<String>,
+    bill_account: bool,
     full_every_s: u64,
 }
 
@@ -83,6 +98,8 @@ impl Config {
             spend_queue: var("FORKRAIL_SPEND_QUEUE"),
             events_queue: var("FORKRAIL_EVENTS_QUEUE"),
             accelerator: var("FORKRAIL_ACCELERATOR"),
+            distribution: var("FORKRAIL_DISTRIBUTION"),
+            bill_account: var("FORKRAIL_BILL_ACCOUNT").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             full_every_s: var("FORKRAIL_FULL_EVERY_S").and_then(|v| v.parse().ok()).unwrap_or(3600).max(300),
         })
     }
@@ -107,6 +124,23 @@ struct State {
     /// keeps what it was.
     #[serde(default)]
     own: BTreeMap<String, Nanos>,
+    /// For the account's bill (`account.rs`): what was counted of each class when `counted_day`
+    /// (unix days) began.
+    #[serde(default)]
+    counted_day: u64,
+    #[serde(default)]
+    counted: BTreeMap<String, Nanos>,
+    /// The last bill held against it (without its lines), the day it was read on, and when a
+    /// read was last tried (a failing one is tried again hourly, not every run: each costs $0.01).
+    #[serde(default)]
+    bill: Option<account::Bill>,
+    #[serde(default)]
+    bill_day: u64,
+    #[serde(default)]
+    bill_tried: u64,
+    /// The steady gaps' daily rate from the last bill, for a month with none of its own yet.
+    #[serde(default)]
+    pace_n: Nanos,
 }
 
 struct Aws {
@@ -487,7 +521,7 @@ async fn run(aws: &Aws, config: &Config, dry_run: bool, full: bool) -> Result<Va
     let routes: Routes = aws.get(&config.bucket, ROUTES_KEY).await?.context("no routing table")?;
     let mut state: State = aws.get(&config.bucket, STATE_KEY).await.ok().flatten().unwrap_or_default();
     if state.month != month {
-        state = State { month, days: std::mem::take(&mut state.days), ..State::default() };
+        state = State { month, days: std::mem::take(&mut state.days), pace_n: state.pace_n, ..State::default() };
     }
     let own_before = std::mem::take(&mut state.own);
     // The routers' ledgers, every run (each UTC day's total needs the one nearest midnight).
@@ -512,6 +546,19 @@ async fn run(aws: &Aws, config: &Config, dry_run: bool, full: bool) -> Result<Va
     let due = full || state.full_at == 0 || end.saturating_sub(state.full_at) >= config.full_every_s || (has_budget && could_reach(&routes, &state, grown));
     let mut report = json!({"month": month, "full_read": due, "grown_at_most_n": grown, "account_duration_ms": account_ms, "dry_run": dry_run});
     bill_check(aws, config, &mut state, &mut report, end, dry_run).await;
+    if config.bill_account {
+        // What was counted of each class as the day begins: the bill read later today ends there.
+        let today = end / 86_400;
+        if state.counted_day != today
+            && let Some(ledger) = freshest.as_ref().filter(|l| end.saturating_sub(l.at) <= STALE_AFTER_S)
+            && let Some(meters) = &ledger.meters
+        {
+            let builds_n = routes.projects.values().filter_map(|p| p.spend.as_ref()).map(|s| s.builds_n(month)).sum();
+            state.counted = account::counted(meters, builds_n, &own_before).into_iter().map(|(class, n)| (class.name().to_owned(), n)).collect();
+            state.counted_day = today;
+        }
+        account_bill(aws, config, &mut state, &mut report, end, dry_run).await;
+    }
     if !due {
         if !dry_run {
             state.own = own_before;
@@ -534,6 +581,47 @@ async fn run(aws: &Aws, config: &Config, dry_run: bool, full: bool) -> Result<Va
                     own_parts.insert(part.to_owned(), *n);
                 }
             }
+        }
+    }
+    // What CloudFront's own totals show over the ledger's counts: from the ledger's first hour
+    // to the whole minute before the one it was written in (the routers count every 10 s), so the
+    // totals never run ahead of the count.
+    if let Some(id) = &config.distribution {
+        match freshest.as_ref().and_then(|l| l.meters.as_ref().map(|m| (l, m))) {
+            Some((ledger, meters)) => {
+                let from = ledger.since.unwrap_or(0).max(check::month_start(month));
+                match edge_read(aws, id, from, ledger.at.saturating_sub(60) / 60 * 60).await {
+                    Ok(served) => {
+                        let counted = account::edge_counted(meters);
+                        let n = account::edge_missing_n(&served, &counted);
+                        report["edge"] = json!({"served": {"requests": served.requests, "bytes_out": served.bytes_out, "bytes_in": served.bytes_in}, "counted": {"requests": counted.requests, "bytes_out": counted.bytes_out, "bytes_in": counted.bytes_in}, "missing_n": n});
+                        own_parts.insert(own::EDGE.to_owned(), n);
+                    }
+                    Err(e) => {
+                        own_errors.insert(own::EDGE, format!("{e:#}"));
+                        if let Some(n) = own_before.get(own::EDGE) {
+                            own_parts.insert(own::EDGE.to_owned(), *n);
+                        }
+                    }
+                }
+            }
+            None => {
+                report["edge"] = json!("no router has published its meters this month");
+                if let Some(n) = own_before.get(own::EDGE) {
+                    own_parts.insert(own::EDGE.to_owned(), *n);
+                }
+            }
+        }
+    }
+    // The account's bill over the count, carried on to now; last month's pace until this
+    // month has a bill of its own.
+    if config.bill_account {
+        match &state.bill {
+            Some(bill) if bill.month == month => own_parts.extend(account::parts(bill, end)),
+            _ if state.pace_n > 0 => {
+                own_parts.insert(own::BILL_PACE.to_owned(), account::paced(state.pace_n, month, end));
+            }
+            _ => {}
         }
     }
     let own = own::Own::new(end, month, own_parts);
@@ -605,10 +693,117 @@ async fn run(aws: &Aws, config: &Config, dry_run: bool, full: bool) -> Result<Va
         }
     }
     if !dry_run {
-        state = State { month, full_at: end, floor, egress_n, said, days: std::mem::take(&mut state.days), own: own.parts.clone() };
+        state = State { month, full_at: end, floor, egress_n, said, own: own.parts.clone(), ..state };
         put_state(aws, config, &state).await?;
     }
     Ok(report)
+}
+
+/// The distribution's totals over [start, end) from CloudWatch (us-east-1, whatever the install's
+/// regions): free, a minute behind, and for the distribution as a whole, not by host. Whole hours
+/// by the hour and the rest by the minute. Requests are every method's; the bytes are a floor
+/// (CloudWatch has bytes to viewers for GET and HEAD only, bytes from them for OPTIONS, POST and
+/// PUT).
+async fn edge_read(aws: &Aws, distribution: &str, start: u64, end: u64) -> Result<account::EdgeCount> {
+    let dims = [("DistributionId", distribution), ("Region", "Global")];
+    let cw = aws.cloudwatch("us-east-1");
+    let hours_end = (end / 3600 * 3600).max(start);
+    let mut total = account::EdgeCount::default();
+    for (from, to, period) in [(start, hours_end, 3600), (hours_end, end, 60)] {
+        if to <= from {
+            continue;
+        }
+        let queries = vec![
+            query("requests", "AWS/CloudFront", "Requests", &dims, period),
+            query("out", "AWS/CloudFront", "BytesDownloaded", &dims, period),
+            query("in", "AWS/CloudFront", "BytesUploaded", &dims, period),
+        ];
+        let found = sums(&cw, queries, from, to).await.context("CloudFront's totals")?;
+        let of = |id: &str| found.get(id).copied().unwrap_or(0.0);
+        total.requests += of("requests");
+        total.bytes_out += of("out");
+        total.bytes_in += of("in");
+    }
+    Ok(total)
+}
+
+/// The whole account's bill over [from, to) (unix days) by service and usage type, credits and
+/// refunds left out: what was used, not what was paid.
+async fn account_lines(aws: &Aws, from: u64, to: u64) -> Result<Vec<account::Line>> {
+    use aws_sdk_costexplorer::types::{DateInterval, Dimension as CeDimension, DimensionValues, Expression, Granularity, GroupDefinition, GroupDefinitionType};
+    let config = aws_sdk_costexplorer::config::Builder::from(&aws.base).region(aws_config::Region::new("us-east-1")).build();
+    let ce = aws_sdk_costexplorer::Client::from_conf(config);
+    let period = DateInterval::builder().start(check::date_of(from)).end(check::date_of(to)).build()?;
+    let credits = Expression::builder().dimensions(DimensionValues::builder().key(CeDimension::RecordType).values("Credit").values("Refund").build()).build();
+    let used = Expression::builder().not(credits).build();
+    let by = |key: CeDimension| GroupDefinition::builder().r#type(GroupDefinitionType::Dimension).key(key.as_str()).build();
+    let amount = |group: &aws_sdk_costexplorer::types::Group, metric: &str| group.metrics().and_then(|m| m.get(metric)).and_then(|v| v.amount()).and_then(|a| a.parse::<f64>().ok()).unwrap_or(0.0);
+    let mut lines: BTreeMap<(String, String), (f64, Nanos)> = BTreeMap::new();
+    let mut token = None;
+    loop {
+        let page = ce
+            .get_cost_and_usage()
+            .time_period(period.clone())
+            .granularity(Granularity::Monthly)
+            .metrics("UnblendedCost")
+            .metrics("UsageQuantity")
+            .filter(used.clone())
+            .group_by(by(CeDimension::Service))
+            .group_by(by(CeDimension::UsageType))
+            .set_next_page_token(token)
+            .send()
+            .await
+            .map_err(|e| anyhow::Error::new(e.into_service_error()).context("Cost Explorer GetCostAndUsage"))?;
+        for result in page.results_by_time() {
+            for group in result.groups() {
+                let key = (group.keys().first().cloned().unwrap_or_default(), group.keys().get(1).cloned().unwrap_or_default());
+                let line = lines.entry(key).or_default();
+                line.0 += amount(group, "UsageQuantity");
+                line.1 += (amount(group, "UnblendedCost") * 1e9).round() as Nanos;
+            }
+        }
+        token = page.next_page_token().map(str::to_owned);
+        if token.is_none() {
+            break;
+        }
+    }
+    Ok(lines.into_iter().map(|((service, usage_type), (quantity, cost_n))| account::Line { service, usage_type, quantity, cost_n }).collect())
+}
+
+/// Once a day from noon UTC, for an install counting its whole account's bill: the month so far
+/// up to today's start, held against what was counted of each class then (`account.rs`). What it
+/// finds is added to forkrail's own costs with the next full read. Each look costs $0.01 a page.
+async fn account_bill(aws: &Aws, config: &Config, state: &mut State, report: &mut Value, end: u64, dry_run: bool) {
+    let today = end / 86_400;
+    if end % 86_400 < 12 * 3600 || state.bill_day >= today || end.saturating_sub(state.bill_tried) < 3600 {
+        return;
+    }
+    let month = check::month_of(end);
+    let first = check::month_start(month) / 86_400;
+    if today <= first {
+        // The month's first day: none of it is on a bill yet (last month's pace stands in).
+        state.bill_day = today;
+        return;
+    }
+    if state.counted_day != today {
+        report["account_bill"] = json!({"note": "no router has published its meters today: nothing to hold the bill against yet"});
+        return;
+    }
+    state.bill_tried = end;
+    match account_lines(aws, first, today).await {
+        Ok(lines) => {
+            let counted = account::Class::ALL.iter().filter_map(|class| state.counted.get(class.name()).map(|n| (*class, *n))).collect();
+            let bill = account::hold(lines, &counted, end, month, today * 86_400);
+            report["account_bill"] = json!({"through": check::date_of(today), "total_n": bill.total_n, "uncounted_n": bill.uncounted_n, "classes": bill.classes, "lines": bill.lines.len()});
+            if !dry_run && let Err(e) = put_json(aws, config, BILL_KEY, &bill).await {
+                report["account_bill"]["error"] = json!(format!("{e:#}"));
+            }
+            state.pace_n = account::pace_per_day(&bill);
+            state.bill = Some(account::Bill { lines: Vec::new(), ..bill });
+            state.bill_day = today;
+        }
+        Err(e) => report["account_bill"] = json!({"error": format!("{e:#}")}),
+    }
 }
 
 /// AWS's bill for `day` (unix days), from Cost Explorer: what's tagged project=forkrail, in all

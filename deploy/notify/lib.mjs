@@ -54,8 +54,21 @@ export const RETRY_AFTER_S = [60, 300, 900, 3600, 7200, 14400, 28800, 43200]
 export const GIVE_UP_AFTER_MS = 24 * 3600 * 1000
 /** A delivery waits this long for an answer, as the platform this copies. */
 export const TIMEOUT_MS = 30_000
-/** SQS delays a message at most this long; a longer wait is several. */
+/** SQS delays a message at most this long; a delivery back before it's due is held (holdFor). */
 export const MAX_DELAY_S = 900
+/** SQS hides a received message for 12 hours at most (with a minute to spare). */
+export const MAX_HOLD_S = 12 * 3600 - 60
+
+/**
+ * How long (seconds) to hide a delivery that came back from the queue before it's due, or 0 if
+ * it's due now. It's held as the same message, not sent again: to Lambda's recursion detection
+ * each message this function sends is another turn of a loop, and it stops a chain at about 16.
+ */
+export function holdFor(due, now = Date.now()) {
+  const left = Math.ceil((Number(due) - now) / 1000)
+  if (!(left > 5)) return 0
+  return Math.min(MAX_HOLD_S, left)
+}
 
 /** The project an event is about, if any (attacks and certificates are the install's). */
 export function projectOf(event) {
