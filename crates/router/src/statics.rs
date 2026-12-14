@@ -745,25 +745,31 @@ pub struct Stored {
 }
 
 /// Values by key, least recently used out first, within `max` bytes of what they hold.
+/// The order index (`tick → key`, as `cache::Memory` keeps it) makes eviction pop the
+/// least recently used entry instead of rescanning every entry per eviction: with a
+/// 64 MiB cache of 1 KiB files a full-map scan per eviction is ~65k comparisons to
+/// drop one entry, all under the lock static hits need.
 pub(crate) struct Lru<V> {
     max: usize,
     used: usize,
     tick: u64,
     entries: HashMap<String, (V, usize, u64)>,
+    order: std::collections::BTreeMap<u64, String>,
 }
 
 impl<V: Clone> Lru<V> {
     pub(crate) fn new(max: usize) -> Self {
-        Self { max, used: 0, tick: 0, entries: HashMap::new() }
+        Self { max, used: 0, tick: 0, entries: HashMap::new(), order: std::collections::BTreeMap::new() }
     }
 
     pub(crate) fn get(&mut self, key: &str) -> Option<V> {
         self.tick += 1;
         let tick = self.tick;
-        self.entries.get_mut(key).map(|(value, _, used)| {
-            *used = tick;
-            value.clone()
-        })
+        let (value, _, used) = self.entries.get_mut(key)?;
+        self.order.remove(used);
+        *used = tick;
+        self.order.insert(tick, key.to_owned());
+        Some(value.clone())
     }
 
     /// Keep `value`, which holds `size` bytes.
@@ -772,12 +778,15 @@ impl<V: Clone> Lru<V> {
             return;
         }
         self.tick += 1;
+        let tick = self.tick;
         self.used += size;
-        if let Some((_, old, _)) = self.entries.insert(key, (value, size, self.tick)) {
+        if let Some((_, old, old_tick)) = self.entries.insert(key.clone(), (value, size, tick)) {
             self.used -= old;
+            self.order.remove(&old_tick);
         }
+        self.order.insert(tick, key);
         while self.used > self.max {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, _, used))| *used).map(|(k, _)| k.clone()) else { break };
+            let Some((_, oldest)) = self.order.pop_first() else { break };
             if let Some((_, size, _)) = self.entries.remove(&oldest) {
                 self.used -= size;
             }
