@@ -34,6 +34,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections still before their preface, at most: the port is open to the internet, and
 /// each one holds a file descriptor the public listeners need too. Past it, new ones are closed.
 const HANDSHAKES: usize = 8192;
+/// Egress pipes open at once, at most: each holds two sockets and a task for its
+/// life, so one tenant's app opening connections without end must not be able
+/// to exhaust the router's descriptors (the public listeners share the budget).
+const EGRESS_PIPES: usize = 8192;
 /// After an accept fails (out of descriptors, say), the next is tried this much later, not at once.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// Pings detect a worker that vanished without closing the connection.
@@ -66,6 +70,7 @@ pub fn parse_egress(spec: &str) -> Result<HashMap<String, String>, String> {
 
 pub async fn serve(listener: TcpListener, tls: TlsAcceptor, registry: Arc<Registry>, egress: EgressTargets, cache: Option<Arc<ResponseCache>>) {
     let handshakes = Arc::new(tokio::sync::Semaphore::new(HANDSHAKES));
+    let egress_pipes = Arc::new(tokio::sync::Semaphore::new(EGRESS_PIPES));
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -80,15 +85,16 @@ pub async fn serve(listener: TcpListener, tls: TlsAcceptor, registry: Arc<Regist
             continue;
         };
         let (tls, registry, egress, cache) = (tls.clone(), registry.clone(), egress.clone(), cache.clone());
+        let egress_pipes = egress_pipes.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(tcp, tls, handshake, &registry, &egress, cache.as_deref()).await {
+            if let Err(e) = handle(tcp, tls, handshake, &registry, &egress, cache.as_deref(), egress_pipes).await {
                 warn!(%peer, error = %e, "tunnel connection failed");
             }
         });
     }
 }
 
-async fn handle(tcp: TcpStream, tls: TlsAcceptor, handshake: tokio::sync::OwnedSemaphorePermit, registry: &Registry, egress: &EgressTargets, cache: Option<&ResponseCache>) -> Result<(), BoxError> {
+async fn handle(tcp: TcpStream, tls: TlsAcceptor, handshake: tokio::sync::OwnedSemaphorePermit, registry: &Registry, egress: &EgressTargets, cache: Option<&ResponseCache>, egress_pipes: Arc<tokio::sync::Semaphore>) -> Result<(), BoxError> {
     let accepted_at = Instant::now();
     tcp.set_nodelay(true)?;
     let (stream, hello) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
@@ -100,7 +106,10 @@ async fn handle(tcp: TcpStream, tls: TlsAcceptor, handshake: tokio::sync::OwnedS
     drop(handshake);
     match hello {
         Hello::Worker(preface) => worker(stream, preface, accepted_at, registry).await,
-        Hello::Egress(hello) => pipe(stream, hello, registry, egress).await,
+        Hello::Egress(hello) => {
+            let permit = egress_pipes.try_acquire_owned().map_err(|_| format!("egress from {}: too many egress connections open", hello.worker_id))?;
+            pipe(stream, hello, registry, egress, permit).await
+        }
         Hello::Purge(hello) => purge(stream, hello, registry, cache).await,
         // Next.js's cache from a worker whose tunnel is gone (`cache/next.rs`).
         Hello::Cache(hello) => match crate::cache::next::get() {
@@ -209,8 +218,9 @@ async fn worker(mut stream: TunnelStream, preface: Preface, accepted_at: Instant
 }
 
 /// An egress connection: check it, connect to the target, and pass bytes both ways until either
-/// side closes or the worker goes.
-async fn pipe(mut stream: TunnelStream, hello: EgressHello, registry: &Registry, egress: &EgressTargets) -> Result<(), BoxError> {
+/// side closes or the worker goes. `_permit` is the pipe's slot in the router-wide cap
+/// (`EGRESS_PIPES`), held for the connection's life.
+async fn pipe(mut stream: TunnelStream, hello: EgressHello, registry: &Registry, egress: &EgressTargets, _permit: tokio::sync::OwnedSemaphorePermit) -> Result<(), BoxError> {
     let EgressHello { worker_id, token, target } = hello;
     let Some(addr) = egress.get(&target) else {
         return Err(format!("egress from {worker_id}: no target {target:?} on this router").into());

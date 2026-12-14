@@ -181,8 +181,8 @@ static PLAIN_STATIC: std::sync::LazyLock<Arc<Engine>> = std::sync::LazyLock::new
 /// values masked in the access log: `api_key`, `accessToken`, `X-Amz-Signature`, but not `keyword`.
 /// `verifier` is OAuth's (`oauth_verifier`, `code_verifier`), `share` a share link's token
 /// (`_vercel_share`).
-const SECRET_PARAMS: [&str; 15] =
-    ["key", "token", "secret", "password", "passwd", "signature", "sig", "auth", "credential", "credentials", "session", "jwt", "bypass", "verifier", "share"];
+const SECRET_PARAMS: [&str; 19] =
+    ["key", "token", "secret", "password", "passwd", "pwd", "signature", "sig", "auth", "credential", "credentials", "session", "sessionid", "jwt", "bypass", "bearer", "verifier", "share", "passphrase"];
 /// And these, as whole names: an OAuth sign-in's `code` (GitHub's, the dashboard's own, any app's)
 /// signs in whoever holds it with the verifier they began the sign-in with, so a team member who
 /// read it in the logs could finish an owner's sign-in as their own; a one-time password; SAML's
@@ -871,6 +871,14 @@ async fn exchange(
                     lease.worker.close_link();
                 }
                 tried.push(lease.worker.id.clone());
+                // Only a body that can be sent again may go on to a worker here:
+                // a streaming body's frames were already pulled onto the link
+                // (and are gone), so continuing would take an empty body -- and
+                // past the attempt cap a refusal loop would spin on links.
+                if !body.replayable() || log.attempts >= MAX_ATTEMPTS {
+                    warn!(request = %log.request_id, link = %lease.worker.id, why, "the router there refused it and the body can't be sent again here");
+                    return answer(client, log.finish_now(error(StatusCode::BAD_GATEWAY, "worker failed"), "worker_failed"));
+                }
                 continue;
             }
             (sent, _) => sent,
@@ -3764,7 +3772,10 @@ pub(crate) fn mask_query(query: &str) -> String {
 }
 
 fn secret_param(name: &str) -> bool {
-    let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    // Decode first: `%74oken` is `token` to every downstream reader, and the
+    // filter below would otherwise read it as `74oken` and wave it through.
+    let decoded = forkrail_common::rules::convert::percent_decode(name);
+    let name: String = decoded.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
     SECRET_PARAMS.iter().any(|s| name.ends_with(s)) || SECRET_NAMES.contains(&name.as_str())
 }
 
@@ -3919,6 +3930,9 @@ fn platform_only(name: &str) -> bool {
         // A schedule's run: its cron expression and the CloudEvent fields only Vercel's scheduler
         // sets (other CloudEvents keep the standard `ce-` ones).
         || name.starts_with("ce-vss")
+        // Analytics' server-side `track` marker (`insights.rs`): the router reads it on
+        // the way in; an app must not be trusted with a client's copy of it either.
+        || name == "x-va-server"
         || matches!(name, "x-now-route-matches" | "x-matched-path" | "x-forkrail-cron-schedule")
 }
 
@@ -4867,6 +4881,8 @@ mod tests {
         // An OAuth callback: the code signs in whoever holds it with their own verifier.
         assert_eq!(mask_query("code=4f1c2b&state=n0nce.preview.example"), "code=REDACTED&state=n0nce.preview.example");
         assert_eq!(mask_query("oauth_verifier=v&Code=c&zipcode=02139&otp=123456"), "oauth_verifier=REDACTED&Code=REDACTED&zipcode=02139&otp=REDACTED");
+        // Percent-encoded and less common spellings are secrets to downstream readers too.
+        assert_eq!(mask_query("%74oken=abc&session_id=x&bearer=y&pwd=z&passphrase=w"), "%74oken=REDACTED&session_id=REDACTED&bearer=REDACTED&pwd=REDACTED&passphrase=REDACTED");
         assert_eq!(mask_query("_vercel_share=jwt&SAMLResponse=PHNhbWw%2B"), "_vercel_share=REDACTED&SAMLResponse=REDACTED");
         assert_eq!(mask_url("https://dash.example/auth/github/callback?code=abc&state=s#x"), "https://dash.example/auth/github/callback?code=REDACTED&state=s");
         assert_eq!(truncate("héllo", 2), "h");
