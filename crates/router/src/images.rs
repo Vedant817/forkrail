@@ -72,8 +72,17 @@ pub struct Images {
     memory: Mutex<Lru<Arc<Optimized>>>,
     /// Misses being made now, by result key: later requests for the same wait for the first.
     flights: Mutex<HashMap<String, Arc<OnceCell<Result<Arc<Optimized>, Failure>>>>>,
+    /// Optimizer calls in flight, at most: distinct URLs are unbounded (a
+    /// visitor can mint them with a changing query on an allowed pattern), and
+    /// each miss is a billed Lambda invocation plus a kept S3 object, so the
+    /// router-side concurrency is capped and excess misses fail as unavailable
+    /// instead of multiplying spend. Identical keys still share one call.
+    optimizer_slots: Arc<tokio::sync::Semaphore>,
     optimizer: Optimizer,
 }
+
+/// Optimizer calls in flight at once across every project on this router.
+const MAX_OPTIMIZER_CALLS: usize = 128;
 
 #[derive(Clone)]
 enum ConfigSlot {
@@ -199,7 +208,7 @@ fn yes() -> bool {
 
 impl Images {
     pub fn new(store: Arc<Statics>, kept: Arc<Statics>, optimizer: Optimizer, memory_bytes: usize) -> Self {
-        Self { store, kept, configs: Mutex::new(HashMap::new()), memory: Mutex::new(Lru::new(memory_bytes)), flights: Mutex::new(HashMap::new()), optimizer }
+        Self { store, kept, configs: Mutex::new(HashMap::new()), memory: Mutex::new(Lru::new(memory_bytes)), flights: Mutex::new(HashMap::new()), optimizer_slots: Arc::new(tokio::sync::Semaphore::new(MAX_OPTIMIZER_CALLS)), optimizer }
     }
 
     /// A deployment's settings, compiled once (they never change: they're named by content).
@@ -283,6 +292,10 @@ impl Images {
 
     /// Have the optimizer make an image, and keep it in memory.
     pub async fn optimize(&self, job: Job) -> Result<Arc<Optimized>, Failure> {
+        // Held for the whole call: past the cap a miss fails as unavailable
+        // (the next request tries again) rather than minting another billed
+        // invocation and kept object without bound.
+        let _slot = self.optimizer_slots.clone().try_acquire_owned().map_err(|_| unavailable())?;
         let store = job.store.clone();
         let event = event(&job);
         let started = Instant::now();
