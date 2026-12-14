@@ -90,9 +90,12 @@ fn closing(text: &str, quote: char) -> Option<usize> {
     None
 }
 
-/// `KEY="value"`, with newlines and carriage returns as `\n` and `\r`.
+/// `KEY="value"`: backslashes and quotes escaped (a trailing `\` would escape
+/// the closing quote and swallow the next line in most parsers), newlines and
+/// carriage returns as `\n` and `\r`.
 fn line(key: &str, value: &str) -> String {
-    format!("{key}=\"{}\"", value.replace('\n', "\\n").replace('\r', "\\r"))
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r");
+    format!("{key}=\"{escaped}\"")
 }
 
 /// What a pull writes into a file holding `existing` (none if there's no file yet).
@@ -168,6 +171,13 @@ pub fn write_pulled(pulled: &Pulled, path: &Path, yes: bool) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path).with_context(|| format!("writing {}", path.display()))?;
+    // An existing file keeps its mode through `open`: tighten it whatever it was,
+    // since secret values are merged into it below.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).with_context(|| format!("writing {}", path.display()))?;
+    }
     file.write_all(merged.text.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     let count = pulled.values.len();
     log(&format!(
@@ -260,6 +270,11 @@ mod tests {
         let m = merge(None, &p);
         assert!(m.text.starts_with("# Created by forkrail env pull: shop's development variables"));
         assert!(m.text.contains("API_URL=\"https://x.test\"\nPEM=\"a\\nb\"\n"), "{}", m.text);
+        // Quotes and trailing backslashes are escaped, so a value can't break
+        // out of its quotes and swallow the next line.
+        let p = pulled(EnvTarget::Development, &[("QUOTED", "say \"hi\"\\")], &[]);
+        let m = merge(None, &p);
+        assert!(m.text.contains("QUOTED=\"say \\\"hi\\\"\\\\\"\n"), "{}", m.text);
         assert!(m.kept.is_empty() && m.placeholders.is_empty());
 
         let p = pulled(EnvTarget::Production, &[], &["STRIPE_KEY"]);
