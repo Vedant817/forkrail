@@ -101,6 +101,12 @@ pub struct Engine {
     error: PhaseRoutes,
     has_filesystem: bool,
     function: Vec<String>,
+    /// The same paths as a set: `find` probes it per request instead of
+    /// scanning the vec (thousands of per-file functions on big programs).
+    function_set: std::collections::HashSet<String>,
+    /// Route index → `(status, dest, from)`, built once at compile: `status_of`/
+    /// `dest_of`/`rule_name` used to linear-scan every phase per decided request.
+    by_index: std::collections::HashMap<usize, (Option<u16>, Option<String>, Option<String>)>,
     fallback: bool,
     clean_urls: bool,
     trailing_slash: Option<bool>,
@@ -574,6 +580,8 @@ impl Engine {
             error: PhaseRoutes::default(),
             has_filesystem: false,
             function: program.function.clone(),
+            function_set: program.function.iter().cloned().collect(),
+            by_index: std::collections::HashMap::new(),
             fallback: program.fallback,
             clean_urls: program.clean_urls,
             trailing_slash: program.trailing_slash,
@@ -629,6 +637,8 @@ impl Engine {
         for phase in [&mut engine.main, &mut engine.filesystem, &mut engine.miss, &mut engine.hit, &mut engine.error] {
             phase.prefilter = Prefilter::new(&phase.routes);
         }
+        let infos: Vec<(usize, Option<u16>, Option<String>, Option<String>)> = engine.all().map(|c| (c.index, c.status, c.dest.clone(), c.from.clone())).collect();
+        engine.by_index = infos.into_iter().map(|(index, status, dest, from)| (index, (status, dest, from))).collect();
         Ok(engine)
     }
 
@@ -833,15 +843,15 @@ impl Engine {
     /// What to call the route at `index` in the access log: where it came from in `vercel.json`
     /// (`redirects[3]`, `routes[0]`), or its index.
     pub fn rule_name(&self, index: usize) -> String {
-        self.all().find(|c| c.index == index).and_then(|c| c.from.clone()).unwrap_or_else(|| format!("route {index}"))
+        self.by_index.get(&index).and_then(|(_, _, from)| from.clone()).unwrap_or_else(|| format!("route {index}"))
     }
 
     fn status_of(&self, index: usize) -> Option<u16> {
-        self.all().find(|c| c.index == index).and_then(|c| c.status)
+        self.by_index.get(&index).and_then(|(status, _, _)| *status)
     }
 
     fn dest_of(&self, index: usize) -> Option<&str> {
-        self.all().find(|c| c.index == index).and_then(|c| c.dest.as_deref())
+        self.by_index.get(&index).and_then(|(_, dest, _)| dest.as_deref())
     }
 
     fn all(&self) -> impl Iterator<Item = &Compiled> {
@@ -967,8 +977,8 @@ impl Engine {
     /// What serves `path`: the function, or a static file by Vercel's rules for folders and
     /// (with `cleanUrls`) `.html` files.
     fn find(&self, path: &str, files: &dyn Files) -> Option<Hit> {
-        if let Some(f) = self.function.iter().find(|f| *f == path) {
-            return Some(Hit::Function(f.clone()));
+        if self.function_set.contains(path) {
+            return Some(Hit::Function(path.to_owned()));
         }
         let decoded = percent_decode(path);
         // An encoded `/` is part of a segment, which no file or function's path has: decoded, it
@@ -976,10 +986,8 @@ impl Engine {
         if decoded != path && path.to_ascii_lowercase().contains("%2f") {
             return None;
         }
-        if decoded != path
-            && let Some(f) = self.function.iter().find(|f| **f == decoded)
-        {
-            return Some(Hit::Function(f.clone()));
+        if decoded != path && self.function_set.contains(&decoded) {
+            return Some(Hit::Function(decoded));
         }
         static_file(&decoded, files, self.clean_urls, self.trailing_slash).map(Hit::Static)
     }
