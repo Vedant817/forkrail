@@ -75,8 +75,10 @@ struct Invocation {
     #[serde(default)]
     via: Option<Via>,
     /// The asker's role in the team, as the dashboard knows it: `owner`, `member`, `developer` or
-    /// `viewer`. Without one nothing is checked here (a push has no person, and dashboards from
-    /// before this sent none).
+    /// `viewer`. Without one, only the requests no person makes are allowed (`permitted`):
+    /// pushes, a deploy hook, the retention sweep, ping/regions, and read-only views.
+    /// Dashboards from before roles existed sent none for everything, so their views keep
+    /// working and their changes stop until they send one.
     #[serde(default)]
     role: Option<String>,
     #[serde(flatten)]
@@ -635,10 +637,46 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
     })
 }
 
+/// Whether a request with no role may ask at all: the requests no person makes (a push,
+/// checked against the project's repository; a deploy hook, against its secret; the
+/// scheduler's retention sweep; ping and regions) and read-only views. Notably not:
+/// `SpendOp::Paused`/`MonthEnd` (only a router's queue message may say those, and it
+/// never reaches `permitted`), env values, source files, or any change.
+fn roleless_allowed(request: &Request) -> bool {
+    match request {
+        Request::GitPush { .. } | Request::GitBranchDeleted { .. } | Request::GitPullRequest { .. } | Request::DeployHook { .. } | Request::Ping | Request::Regions => true,
+        Request::Retention { op: RetentionOp::Sweep { .. } } => true,
+        Request::Redirects { op, .. } if !op.changes() => true,
+        Request::Routes { op, .. } if !op.changes() => true,
+        Request::Domains { op } if !op.changes() => true,
+        Request::Schedules { op } if !op.changes() => true,
+        Request::Cache { op } if !op.changes() => true,
+        Request::Protection { op } if !op.changes() => true,
+        Request::Spend { op } if !op.changes() => true,
+        Request::Firewall { op, .. } if !op.changes() => true,
+        Request::DeployHooks { op } if !op.changes() => true,
+        Request::Retention { op } if !op.changes() => true,
+        _ => false,
+    }
+}
+
 /// Whether someone with `role` may ask for `request`: the dashboard's own check, made again.
 /// The reason, if not.
 async fn permitted(ctx: &Ctx, role: Option<&str>, request: &Request) -> Result<(), String> {
-    let Some(role) = role else { return Ok(()) };
+    let Some(role) = role else {
+        // No role: only what no person asks for, and read-only views. A push is
+        // checked against the project's own repository, a deploy hook against its
+        // secret, and the retention sweep is the scheduler's; ping and regions say
+        // nothing sensitive. Everything else -- every change, every value, every
+        // source file -- needs the dashboard to say who is asking, so a caller
+        // that omits the role gets the internal set and nothing more, instead of
+        // skipping `allowed` altogether.
+        return if roleless_allowed(request) {
+            Ok(())
+        } else {
+            Err("a request without a role: only a push, a deploy hook, the retention sweep, ping, regions and read-only views may ask that way".to_owned())
+        };
+    };
     // What a developer may do to a deployment depends on which it is.
     let record = match (role, request) {
         ("developer", Request::Redeploy { id, .. } | Request::BuildCancel { id } | Request::Remove { id } | Request::Retention { op: RetentionOp::Restore { id } })
@@ -1314,5 +1352,46 @@ mod tests {
         // Logged without anything but the op, the project and the id.
         let about = about(&parse(restore)).to_string();
         assert!(about.contains("restore") && about.contains("a1b2c3d4"), "{about}");
+    }
+
+    #[test]
+    fn without_a_role_only_internal_and_read_only_requests_pass() {
+        let may = |v: Value| roleless_allowed(&parse(v));
+        // What no person asks: a push (checked against the project's repo), a deploy
+        // hook (against its secret), the scheduler's retention sweep, ping/regions.
+        for yes in [
+            json!({"action": "git_push", "project": "p", "repo_id": 7, "branch": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}),
+            json!({"action": "git_branch_deleted", "project": "p", "repo_id": 7, "branch": "feature/logs"}),
+            json!({"action": "git_pull_request", "project": "p", "repo_id": 7, "number": 12, "branch": "feature/logs"}),
+            json!({"action": "deploy_hook", "project": "p", "id": "aaaaaaaaaaaa", "secret": "x"}),
+            json!({"action": "retention", "op": "sweep", "actor": "schedule"}),
+            json!({"action": "ping"}),
+            json!({"action": "regions"}),
+            // Read-only views, for dashboards from before roles were sent.
+            json!({"action": "redirects", "project": "p", "op": "list"}),
+            json!({"action": "firewall", "project": "p", "op": "get"}),
+            json!({"action": "spend", "op": "get"}),
+            json!({"action": "retention", "op": "get", "project": "p"}),
+        ] {
+            assert!(may(yes.clone()), "{yes}");
+        }
+        // Everything else needs a role -- including the spend events only a router's
+        // queue message may send, env values, and source files.
+        for no in [
+            json!({"action": "promote", "id": "a1b2c3d4"}),
+            json!({"action": "deploy", "project": "p", "production": true, "upload": {"sha256": "ab", "files": 3, "bytes": 10}}),
+            json!({"action": "env_set", "project": "p", "values": {"K": "v"}, "targets": ["production"]}),
+            json!({"action": "env_pull", "project": "p", "target": "development"}),
+            json!({"action": "source_list", "id": "a1b2c3d4"}),
+            json!({"action": "source_file", "id": "a1b2c3d4", "path": "src/app.tsx"}),
+            json!({"action": "spend", "op": "paused", "project": "p", "reason": "project_budget"}),
+            json!({"action": "spend", "op": "set_install", "dollars": 20.0}),
+            json!({"action": "project_delete", "project": "p"}),
+            json!({"action": "settings", "project": "p", "memory_mb": 768}),
+            json!({"action": "retention", "op": "restore", "id": "a1b2c3d4"}),
+            json!({"action": "firewall", "project": "p", "op": "change", "changes": [{"action": "firewallEnabled", "value": false}]}),
+        ] {
+            assert!(!may(no.clone()), "{no}");
+        }
     }
 }
