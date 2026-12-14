@@ -893,6 +893,9 @@ impl Pool {
             drop(spent);
             pool.ended(&payload.worker_id, secs, outcome);
         });
+        // Wake a reaper sleeping on an idle pool (its hedge/backoff rounds are
+        // due from this spawn on, and an empty pool is asleep until told).
+        self.changed.notify_waiters();
         true
     }
 
@@ -1278,6 +1281,33 @@ impl Pool {
         tokio::pin!(deadline);
         let mut next_deadline: Option<Instant> = None;
         loop {
+            // An idle pool has nothing to reap, scale or retire: sleep until a
+            // change wakes us (spawns and requests notify `changed`; a request
+            // waiting on this pool also drives `scale` itself) or a second
+            // passes for the log limiter, instead of locking state 20 times a
+            // second for every pool in the table, busy or not. Anything that
+            // could need a round -- a worker, a spawn under way (backoff
+            // included), a waiter, an expected early start -- makes it non-idle.
+            let idle = {
+                let state = self.state.lock().unwrap();
+                state.workers.is_empty() && state.starting.is_empty() && state.waiting == 0 && state.expecting.is_empty() && state.next_spawn.is_none()
+            };
+            if idle {
+                if self.closed.load(Ordering::Relaxed) {
+                    info!(pool = %self.cfg.name, "pool closed");
+                    return;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {
+                        self.log_limiter.tick();
+                    }
+                    _ = &mut notified => {
+                        notified.set(changed.notified());
+                        notified.as_mut().enable();
+                    }
+                }
+                continue;
+            }
             // Rounds that a change woke only retire workers. Spawning is left to the requests,
             // which scale after each try for a slot, and to the tick (back-offs, headroom):
             // the change that wakes this round, a worker connecting or a slot freeing, also wakes

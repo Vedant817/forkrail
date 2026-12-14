@@ -1985,6 +1985,7 @@ dependencies = [
  "bytes",
  "flate2",
  "forkrail-common",
+ "futures-util",
  "h2 0.4.21",
  "http-body-util",
  "hyper 1.12.0",

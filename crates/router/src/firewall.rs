@@ -316,7 +316,7 @@ impl Firewalls {
     }
 
     /// Bring the configurations in force to `wanted`; whether every one of them could be read.
-    async fn sync(&self, wanted: &Refs, statics: &Statics) -> bool {
+    async fn sync(self: &Arc<Self>, wanted: &Refs, statics: &Arc<Statics>) -> bool {
         let mut complete = true;
         let current = self.in_force.borrow().clone();
         let mut in_force = Refs::default();
@@ -335,13 +335,31 @@ impl Firewalls {
                 }
             }
         }
+        // Every project's configuration together: a rollout to hundreds of
+        // projects was hundreds of sequential S3 reads (compiled-cache hits
+        // return at once; the misses fetch concurrently).
+        let mut fetched: HashMap<String, Option<Arc<Firewall>>> = HashMap::new();
+        {
+            use futures_util::StreamExt;
+            let owned: Vec<(String, String)> = wanted.projects.iter().map(|(p, i)| (p.clone(), i.clone())).collect();
+            let mut jobs = futures_util::stream::iter(owned)
+                .map(|(project, id)| {
+                    let me = self.clone();
+                    let statics = statics.clone();
+                    async move { let got = me.get(&id, &statics).await; (project, got) }
+                })
+                .buffer_unordered(32);
+            while let Some((project, f)) = jobs.next().await {
+                fetched.insert(project, f);
+            }
+        }
         for (project, id) in &wanted.projects {
-            match self.get(id, statics).await {
-                Some(f) => {
-                    next.projects.insert(project.clone(), f);
+            match fetched.get(project) {
+                Some(Some(f)) => {
+                    next.projects.insert(project.clone(), f.clone());
                     in_force.projects.insert(project.clone(), id.clone());
                 }
-                None => {
+                _ => {
                     complete = false;
                     if let (Some(f), Some(old)) = (previous.projects.get(project), current.projects.get(project)) {
                         next.projects.insert(project.clone(), f.clone());
@@ -663,7 +681,7 @@ mod tests {
     async fn configurations_load_from_the_store_and_a_bad_one_leaves_the_last_in_force() {
         let dir = std::env::temp_dir().join(format!("forkrail-fw-{}", forkrail_common::random_hex(4)));
         std::fs::create_dir_all(dir.join("static/firewall")).unwrap();
-        let statics = Statics::new(crate::statics::Source::Dir(dir.clone()), 1 << 20);
+        let statics = Arc::new(Statics::new(crate::statics::Source::Dir(dir.clone()), 1 << 20));
         let good = json!({"rules": [rule("r1", "/blocked", json!({"action": "deny"}))]}).to_string();
         let good_id = "a".repeat(64);
         std::fs::write(dir.join(format!("static/firewall/{good_id}.json")), &good).unwrap();
