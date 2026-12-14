@@ -404,10 +404,25 @@ let config = m.config ?? m.default?.config ?? m.default;
 if (typeof config === 'function') config = config();
 config = await config;
 process.stdout.write('\n\u0000forkrail-config\u0000' + JSON.stringify(config ?? null));"#;
-    let cache = std::env::temp_dir().join("forkrail-vercel-config");
+    // The person's own cache, not the shared temp dir: another local user's
+    // planted fallback package must never be resolved into this run.
+    let cache = crate::package::cache_dir().map(|d| d.join("vercel-config")).unwrap_or_else(|_| std::env::temp_dir().join("forkrail-vercel-config"));
     let fallback = format!("file://{}/package.json", cache.display());
+    // The config file is the repository's code: it runs with the machine's
+    // credentials and this CLI's saved token stripped, as build commands do
+    // (`buildlog::run_to_end`), whatever environment the person deploys from.
+    let scrub = |command: &mut std::process::Command| {
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if key.starts_with("AWS_") || key == "FORKRAIL_TOKEN" {
+                command.env_remove(&*key);
+            }
+        }
+    };
     let run = || -> Result<(bool, String, String)> {
-        let mut child = std::process::Command::new("node")
+        let mut node = std::process::Command::new("node");
+        scrub(&mut node);
+        let mut child = node
             .args(["--input-type=module", "-e", RUN])
             .arg(dir.join(name))
             .arg(HOOKS)
@@ -451,7 +466,9 @@ process.stdout.write('\n\u0000forkrail-config\u0000' + JSON.stringify(config ?? 
             .and_then(|p| ["dependencies", "devDependencies"].iter().find_map(|d| p.get(d)?.get("@vercel/config")?.as_str().map(str::to_owned)))
             .unwrap_or_else(|| "latest".to_owned());
         std::fs::create_dir_all(&cache)?;
-        let installed = std::process::Command::new("npm")
+        let mut npm = std::process::Command::new("npm");
+        scrub(&mut npm);
+        let installed = npm
             .args(["install", "--no-save", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error", "--prefix"])
             .arg(&cache)
             .arg(format!("@vercel/config@{version}"))
@@ -481,10 +498,23 @@ pub fn read(dir: &Path) -> Result<Spec> {
     read_as(dir, None)
 }
 
+/// `read` without running anything: a `vercel.ts` (or `.js` …) is the repository's code, run
+/// only in a builder, so reading for a remote deploy treats it as no config at all (the
+/// builder reads it for real, and says so there if it is wrong). For places that read a
+/// project only to describe it or fail early on a `vercel.json` — never a reason to execute
+/// the project's config on the person's machine with their credentials around.
+pub fn read_static(dir: &Path) -> Result<Spec> {
+    read_as_run(dir, None, false)
+}
+
 /// `read`, for a project whose settings choose its framework preset (`preset`, a Vercel slug such
 /// as `flask`): `vercel.json`'s `framework` still wins, as on Vercel.
 pub fn read_as(dir: &Path, preset: Option<&str>) -> Result<Spec> {
-    let mut spec = read_spec(dir, preset)?;
+    read_as_run(dir, preset, true)
+}
+
+fn read_as_run(dir: &Path, preset: Option<&str>, run: bool) -> Result<Spec> {
+    let mut spec = read_spec(dir, preset, run)?;
     if let Some(top) = spec.config.as_ref().and_then(Value::as_object) {
         spec.bulk_redirects = bulk_path(top)?;
         spec.schedules = schedules(top)?;
@@ -616,8 +646,8 @@ fn bulk_path(top: &Map<String, Value>) -> Result<Option<String>> {
     }
 }
 
-fn read_spec(dir: &Path, preset: Option<&str>) -> Result<Spec> {
-    let mut spec = find_spec(dir, preset)?;
+fn read_spec(dir: &Path, preset: Option<&str>, run: bool) -> Result<Spec> {
+    let mut spec = find_spec(dir, preset, run)?;
     // The version of its language the function runs: a static site has no function, and Go and
     // Rust programs run on Amazon Linux whatever their version.
     if !spec.static_only() {
@@ -633,11 +663,16 @@ fn read_spec(dir: &Path, preset: Option<&str>) -> Result<Spec> {
     Ok(spec)
 }
 
-fn find_spec(dir: &Path, preset: Option<&str>) -> Result<Spec> {
+fn find_spec(dir: &Path, preset: Option<&str>, run: bool) -> Result<Spec> {
     let exists = |rel: &str| dir.join(rel).is_file();
-    let (name, config, order) = match load_config_ordered(dir, true)? {
-        Some((name, config, order)) => (name, Some(config), order),
-        None => ("vercel.json", None, None),
+    let (name, config, order) = match load_config_ordered(dir, run) {
+        Ok(Some((name, config, order))) => (name, Some(config), order),
+        Ok(None) => ("vercel.json", None, None),
+        // Not running anything (a remote deploy's early read): a ts/js config is
+        // the builder's to run and judge, so it reads as no config here, as
+        // `push_deploys` already treats it.
+        Err(_) if !run => ("vercel.json", None, None),
+        Err(e) => return Err(e),
     };
     let path = std::path::PathBuf::from(name);
     let top = config.as_ref().and_then(Value::as_object);

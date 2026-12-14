@@ -343,7 +343,9 @@ pub async fn begin_deploy(client: &Client, args: RemoteDeploy, progress: &Progre
     let dir = deploy::project_dir(&args.dir)?;
     let production = deploy::production_command(&args.dir, &dir, args.project.as_deref());
     // Read here too, so a vercel.json the builder would refuse fails before anything's uploaded.
-    let spec = vercel::read(&dir)?;
+    // Statically: a vercel.ts here is the repository's code and runs only in the builder,
+    // never on this machine before the upload it was meant to precede.
+    let spec = vercel::read_static(&dir)?;
     let project = match args.project {
         Some(name) => name,
         None => deploy::project_from_dir(&dir)?,
