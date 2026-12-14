@@ -64,16 +64,26 @@ struct Index {
     scopes: HashMap<String, u64>,
     /// Pages used since the last sweep: their files' times are set then.
     touched: HashSet<String>,
+    /// `(used_ms, hash)` for every page, least recently used first: eviction pops
+    /// from the front instead of collecting and sorting every page under the lock.
+    order: std::collections::BTreeMap<(u64, String), ()>,
+    /// `(stored_ms, hash)` for every page: a peer's catch-up (`since`) is a range,
+    /// not a collect-and-sort of the whole store.
+    by_stored: std::collections::BTreeMap<(u64, String), ()>,
 }
 
 impl Index {
     fn insert(&mut self, hash: String, info: Info) {
-        if let Some(old) = self.files.insert(hash, info.clone()) {
+        if let Some(old) = self.files.insert(hash.clone(), info.clone()) {
             self.used -= old.size;
             self.uncount(&old);
+            self.order.remove(&(old.used_ms, hash.clone()));
+            self.by_stored.remove(&(old.stored_ms, hash.clone()));
         }
         self.used += info.size;
-        *self.scopes.entry(info.deployment).or_default() += info.size;
+        *self.scopes.entry(info.deployment.clone()).or_default() += info.size;
+        self.order.insert((info.used_ms, hash.clone()), ());
+        self.by_stored.insert((info.stored_ms, hash), ());
     }
 
     fn uncount(&mut self, info: &Info) {
@@ -87,6 +97,8 @@ impl Index {
 
     fn remove(&mut self, hash: &str) -> Option<Info> {
         let info = self.files.remove(hash)?;
+        self.order.remove(&(info.used_ms, hash.to_owned()));
+        self.by_stored.remove(&(info.stored_ms, hash.to_owned()));
         self.used -= info.size;
         self.uncount(&info);
         self.touched.remove(hash);
@@ -96,17 +108,31 @@ impl Index {
     /// Pages of `scope` to delete so it holds at most `max` bytes with `extra` more (a page being
     /// written), least recently used first, never `keep`. Taken out of the index.
     fn evict_scope(&mut self, scope: &str, max: u64, extra: u64, keep: &str) -> Vec<(String, Info)> {
-        if self.scopes.get(scope).copied().unwrap_or(0) + extra <= max {
+        let mut scope_bytes = self.scopes.get(scope).copied().unwrap_or(0);
+        if scope_bytes + extra <= max {
             return Vec::new();
         }
         let target = (max * EVICT_TO_PCT / 100).saturating_sub(extra);
-        let mut order: Vec<(u64, String)> = self.files.iter().filter(|(h, i)| i.deployment == scope && h.as_str() != keep).map(|(h, i)| (i.used_ms, h.clone())).collect();
-        order.sort_unstable();
-        let mut out = Vec::new();
-        for (_, hash) in order {
-            if self.scopes.get(scope).copied().unwrap_or(0) <= target {
+        // Walk the LRU order from the front, taking this scope's pages (never
+        // `keep`) until it is down to the target: no collect-and-sort of the
+        // whole store, and only evicted hashes are cloned.
+        let mut candidates: Vec<String> = Vec::new();
+        for ((_, hash), _) in self.order.iter() {
+            if scope_bytes <= target {
                 break;
             }
+            if hash == keep {
+                continue;
+            }
+            if let Some(info) = self.files.get(hash)
+                && info.deployment == scope
+            {
+                scope_bytes = scope_bytes.saturating_sub(info.size);
+                candidates.push(hash.clone());
+            }
+        }
+        let mut out = Vec::new();
+        for hash in candidates {
             if let Some(info) = self.remove(&hash) {
                 out.push((hash, info));
             }
@@ -123,20 +149,31 @@ impl Index {
             return Vec::new();
         }
         // Down to a share of the cap, not just under it: the next writes don't search again.
+        // Pop least recently used from the order index; `keep` is stepped over
+        // (taken out for this pass, put back after) rather than cloned around.
         let target = max * EVICT_TO_PCT / 100;
-        let mut order: Vec<(u64, String)> = self.files.iter().filter(|(h, _)| h.as_str() != keep).map(|(h, i)| (i.used_ms, h.clone())).collect();
-        order.sort_unstable();
         let mut out = Vec::new();
         let mut freed = 0;
-        for (_, hash) in order {
-            let still = self.used + extra > target || short(freed);
-            if !still {
+        let mut kept: Option<(u64, String)> = None;
+        loop {
+            if self.used + extra <= target && !short(freed) {
                 break;
             }
+            let Some((key, _)) = self.order.pop_first() else { break };
+            if key.1 == keep {
+                kept = Some(key);
+                continue;
+            }
+            let hash = key.1.clone();
+            // Already out of `order` (popped above); `remove` takes it out of
+            // the files map, the stored index and the scope counts.
             if let Some(info) = self.remove(&hash) {
                 freed += info.size;
                 out.push((hash, info));
             }
+        }
+        if let Some(key) = kept {
+            self.order.insert(key, ());
         }
         out
     }
@@ -242,8 +279,17 @@ impl Disk {
     pub fn used(&self, hash: &str) {
         let mut index = self.index.lock().unwrap();
         if let Some(info) = index.files.get_mut(hash) {
-            info.used_ms = now_ms();
-            index.touched.insert(hash.to_owned());
+            let now = now_ms();
+            if info.used_ms != now {
+                let old = info.used_ms;
+                info.used_ms = now;
+                let key = hash.to_owned();
+                index.order.remove(&(old, key.clone()));
+                index.order.insert((now, key), ());
+            }
+            if !index.touched.contains(hash) {
+                index.touched.insert(hash.to_owned());
+            }
         }
     }
 
@@ -369,10 +415,13 @@ impl Disk {
     /// Pages made here while the home region couldn't be reached aren't given: the home's are.
     pub fn since(&self, since_ms: u64) -> Vec<(String, String)> {
         let index = self.index.lock().unwrap();
-        let mut found: Vec<(u64, String, String)> =
-            index.files.iter().filter(|(_, i)| i.stored_ms > since_ms && !i.local).map(|(h, i)| (i.stored_ms, i.deployment.clone(), h.clone())).collect();
-        found.sort_unstable();
-        found.into_iter().map(|(_, d, h)| (d, h)).collect()
+        // A range over the stored index, oldest first, instead of collecting
+        // and sorting every page on each peer subscribe.
+        index
+            .by_stored
+            .range((since_ms.saturating_add(1), String::new())..)
+            .filter_map(|((_, hash), _)| index.files.get(hash).filter(|i| !i.local).map(|i| (i.deployment.clone(), hash.clone())))
+            .collect()
     }
 
     /// Index the pages here, from their files. Run once at start; reads meanwhile index what they
